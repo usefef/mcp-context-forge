@@ -462,7 +462,7 @@ async def test_call_tool_success(monkeypatch):
     mock_content = MagicMock()
     mock_content.type = "text"
     mock_content.text = "hello"
-    # Explicitly set optional metadata to None to avoid MagicMock Pydantic validation issues
+    # 将可选元数据显式设为 None，以免 Pydantic 校验收到 MagicMock 对象。
     mock_content.annotations = None
     mock_content.meta = None
     mock_result.content = [mock_content]
@@ -471,9 +471,9 @@ async def test_call_tool_success(monkeypatch):
     async def fake_get_db():
         yield mock_db
 
-    # Ensure no accidental 'structured_content' MagicMock attribute is present
+    # 显式清空 structured_content，避免 MagicMock 自动生成该属性。
     mock_result.structured_content = None
-    # Prevent model_dump from returning a MagicMock with a 'structuredContent' key
+    # 让 model_dump() 返回空字典，以免 MagicMock 生成 structuredContent 字段。
     mock_result.model_dump = lambda by_alias=True: {}
 
     monkeypatch.setattr("mcpgateway.transports.streamablehttp_transport.get_db", fake_get_db)

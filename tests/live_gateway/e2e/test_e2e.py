@@ -123,9 +123,9 @@ def jwt_token() -> str:
 
 @pytest.fixture(scope="module")
 def mcp_url() -> str:
-    # Trailing slash matters: ContextForge's MCPPathRewriteMiddleware rewrites
-    # /mcp to /mcp/, but the rewrite doesn't survive a streaming POST cleanly
-    # (surfaces as httpx.ReadError during initialize). Send /mcp/ directly.
+    # 保留末尾的斜杠。MCPPathRewriteMiddleware 会把 /mcp 改写为 /mcp/。
+    # 流式 POST 在改写后可能在 initialize 阶段出现 httpx.ReadError。
+    # 测试直接请求 /mcp/。
     return f"{BASE_URL}/mcp/"
 
 
@@ -150,18 +150,38 @@ async def client(jwt_token: str, mcp_url: str):
     timeout = httpx2.Timeout(_CLIENT_TIMEOUT)
     headers = {"Authorization": f"Bearer {jwt_token}"}
 
-    # anyio task groups (inside streamable_http_client / ClientSession) must be
-    # entered and exited from the same task. pytest-asyncio drives async-gen
-    # fixture setup and teardown in separate tasks, so run the whole session
-    # lifecycle in a dedicated runner task and hand the session to the test.
+    # streamable_http_client 和 ClientSession 内部的 anyio 任务组
+    # 必须在同一个任务中进入和退出。pytest-asyncio 用不同任务
+    # 启动和清理异步生成器 fixture，因此将整个会话的生命周期
+    # 放在独立任务中运行，再将会话交给测试使用。
     ready = asyncio.Event()
     release = asyncio.Event()
     holder: dict[str, Any] = {}
 
+    """
+    传输层
+    streamable_http_client()
+        ↓
+    会话层
+    ClientSession()
+        ↓
+    初始化会话层协议
+    session.initialize()
+        ↓
+    会话层 协议操作
+    session.list_tools()
+    session.call_tool()
+    session.read_resource()
+    """
+
     async def _session_runner() -> None:
         try:
+            # 建立传输层 streamable_http
             async with streamable_http_client(mcp_url, http_client=create_mcp_http_client(headers=headers, timeout=timeout)) as (read_stream, write_stream):
+                # 拿到一对读写流（read_stream / write_stream），相当于建立了一条双向通信通道。
                 async with ClientSession(read_stream, write_stream, read_timeout_seconds=_CLIENT_TIMEOUT) as session:
+                    # 调用 initialize() 完成协议握手/初始化 （协议版本是否兼容、双方各自支持哪些能力，并非三次握手，四次挥手）
+                    # 以及 MCP 特有的能力：initialize() 握手、list_tools()、call_tool()、read_resource()
                     await session.initialize()
                     holder["session"] = session
                     ready.set()
@@ -885,12 +905,35 @@ class TestToolCalls:
         print(f"    -> convert-time(UTC->NY) = {result.content[0].text}")
 
     async def test_echo(self, client: ClientSession) -> None:
+        """
+        同形的 JSON-RPC 请求示例。
+        {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "fast-time-echo",
+            "arguments": {"message": "hello"}
+            }
+        }
+
+
+        MCP 客户端
+        → /mcp/ 或 /servers/{server_id}/mcp/
+        → MCPPathRewriteMiddleware → MCP SDK
+        → _adapt_call_tool() → call_tool()
+        → ToolService.invoke_tool() → _resolve_tool_for_invocation()
+        → 建立或复用后端会话 → _call_upstream_tool()
+        → 后端执行工具，结果沿调用链返回
+        
+        """
         test_message = "hello-from-mcp-protocol-e2e"
         result = await client.call_tool("fast-time-echo", {"message": test_message})
         assert result.is_error is False, f"echo returned error (upstream may be down): {result.content}"
         text = result.content[0].text
         assert test_message in text, f"echo did not return message: {text}"
         print(f"    -> echo('{test_message}') = {text}")
+
 
     async def test_get_stats(self, client: ClientSession) -> None:
         result = await client.call_tool("fast-time-get-stats", {})

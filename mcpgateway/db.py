@@ -3452,7 +3452,7 @@ class Tool(Base):
         Returns:
             str: Display/lookup name to use for this tool.
         """
-        # Instance access resolves Column to Python value; cast ensures static acceptance
+        # 从 ORM 实例读取列会得到 Python 值，cast 为静态类型检查提供类型信息。
         if getattr(self, "_computed_name", None):
             return cast(str, getattr(self, "_computed_name"))
         custom_name_slug = slugify(getattr(self, "custom_name_slug"))
@@ -4491,7 +4491,7 @@ class Server(Base):
         viewonly=True,
     )
 
-    # Many-to-many relationships for associated items
+    # 虚拟服务和工具等条目之间使用多对多关系。
     tools: Mapped[List["Tool"]] = relationship("Tool", secondary=server_tool_association, back_populates="servers")
     resources: Mapped[List["Resource"]] = relationship("Resource", secondary=server_resource_association, back_populates="servers")
     prompts: Mapped[List["Prompt"]] = relationship("Prompt", secondary=server_prompt_association, back_populates="servers")

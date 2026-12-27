@@ -5910,14 +5910,14 @@ class ToolService(BaseService):
                 raise ToolInvocationError(f"Tool '{name}' is deprecated and cannot be executed. Please update your agent to use an alternative tool.")
 
             # ═══════════════════════════════════════════════════════════════════════════
-            # SECURITY: Enforce server scoping if server_id is provided
-            # Tool must be attached to the specified virtual server
+            # 安全要求：请求指定 server_id 时，按虚拟服务限制工具范围。
+            # 工具必须关联到请求指定的虚拟服务。
             # ═══════════════════════════════════════════════════════════════════════════
             if server_id and not tool_membership_verified:
                 tool_id_for_check = tool_payload.get("id")
                 if not tool_id_for_check:
-                    # Cannot verify server membership without tool ID - deny access
-                    # This should not happen with properly cached tools, but fail safe
+                    # 缺少工具 ID 时无法验证归属，因此拒绝访问。
+                    # 正常的工具缓存包含 ID。缓存异常时仍按默认拒绝处理。
                     logger.warning("Tool '%s' has no ID in payload, cannot verify server membership", name)
                     raise ToolNotFoundError(f"Tool not found: {name}")
 
@@ -5936,14 +5936,14 @@ class ToolService(BaseService):
         elif require_model_visible and not is_direct_proxy and not is_model_visible_tool(tool_payload):
             raise ToolNotFoundError(f"Tool not found: {name}")
 
-        # Input-schema validation (#5629): shared by invoke_tool and preview_tool_invocation
-        # so the two can never disagree about whether a given set of arguments is acceptable.
-        # Reported, not raised -- see ResolvedTool.schema_validation_error.
+        # invoke_tool 和 preview_tool_invocation 共用输入 schema 校验（#5629）。
+        # 两条路径对同一组参数使用同一套校验规则。
+        # 将校验错误保存在 ResolvedTool.schema_validation_error，交给调用方处理。
         #
-        # Offloaded to a thread because a regex-bearing schema blocks on
-        # SandboxPool.submit().result(), which is a synchronous wait on the worker
-        # process. Without this, a hostile request holds the event loop for the
-        # sandbox's timeout budget instead of returning to it immediately.
+        # 在线程中运行校验。处理含正则表达式的 schema 时，
+        # SandboxPool.submit().result() 会同步等待工作进程。
+        # 把等待留在线程中，事件循环可以继续处理其他请求，
+        # 即使沙箱任务一直运行到超时。
         schema_validation_error = await asyncio.to_thread(_validate_tool_input_arguments, arguments, tool_payload.get("input_schema")) if arguments is not None else None
 
         return ResolvedTool(
@@ -6045,10 +6045,10 @@ class ToolService(BaseService):
         if request_headers:
             request_headers_var.set(request_headers)
         # ═══════════════════════════════════════════════════════════════════════════
-        # PHASE 1: Resolve tool name to an authorized, invocable target.
-        # Shared with preview_tool_invocation (#5629) via _resolve_tool_for_invocation
-        # so tool lookup, RBAC, visibility rules, and input-schema validation cannot
-        # drift between the two paths.
+        # 第一阶段：根据工具名确定调用方有权执行的目标。
+        # 调用与预览共用 _resolve_tool_for_invocation（#5629）。
+        # 两条路径使用相同的工具查找、RBAC、可见范围和
+        # 输入 schema 校验规则。
         # ═══════════════════════════════════════════════════════════════════════════
         resolved = await self._resolve_tool_for_invocation(db, name, request_headers, user_email, token_teams, server_id, require_app_visible, require_model_visible, arguments=arguments)
         is_direct_proxy = resolved.is_direct_proxy
@@ -6057,7 +6057,7 @@ class ToolService(BaseService):
         tool_payload = resolved.tool_payload
         gateway_payload = resolved.gateway_payload
 
-        # Extract A2A-related data from annotations (will be used after db.close() if A2A tool)
+        # 从注解提取 A2A 数据，供关闭数据库会话后的 A2A 工具调用使用。
         tool_annotations = tool_payload.get("annotations") or {}
         tool_integration_type = tool_payload.get("integration_type")
         a2a_agent = None
@@ -6081,8 +6081,8 @@ class ToolService(BaseService):
             gateway = tool.gateway
 
         # ═══════════════════════════════════════════════════════════════════════════
-        # PHASE 2: Extract all needed data to local variables before network I/O
-        # This allows us to release the DB session before making HTTP calls
+        # 第二阶段：发起网络请求前，把所需数据复制到局部变量。
+        # 这样可以在发出 HTTP 请求前释放数据库会话。
         # ═══════════════════════════════════════════════════════════════════════════
         tool_id = tool_payload.get("id") or (str(tool.id) if tool else "")
         tool_name_original = tool_payload.get("original_name") or tool_payload.get("name") or name
@@ -6125,8 +6125,8 @@ class ToolService(BaseService):
         tool_timeout_ms = tool_payload.get("timeout_ms")
         effective_timeout = (tool_timeout_ms / 1000) if tool_timeout_ms else settings.tool_timeout
 
-        # Save gateway existence as local boolean BEFORE db.close()
-        # to avoid checking ORM object truthiness after session is closed
+        # 调用 db.close() 前，用局部布尔值记录后端网关是否存在。
+        # 关闭会话后使用这个值判断后端网关是否存在。
         has_gateway = gateway_payload is not None
         gateway_url = gateway_payload.get("url") if has_gateway else None
         gateway_name = gateway_payload.get("name") if has_gateway else None
@@ -7488,12 +7488,12 @@ class ToolService(BaseService):
                         elif transport == "streamablehttp":
                             tool_call_result = await connect_to_streamablehttp_server(gateway_url, headers=headers)
 
-                        # In direct proxy mode, preserve the upstream response verbatim
-                        # (no jsonpath filtering, no structured/unstructured split) but
-                        # still route through the canonical coercion so the egress sees
-                        # a ``ToolResult`` with snake-case ``is_error`` rather than a
-                        # raw MCP SDK ``CallToolResult`` with camelCase ``isError``
-                        # (#4202 egress regression on the direct-proxy path).
+                        # 直连代理模式保留后端响应的内容。
+                        # 此模式跳过 JSONPath 过滤及结构化与非结构化内容的拆分。
+                        # 仍然通过统一的转换逻辑，
+                        # 向响应层返回带 is_error 字段的 ToolResult。
+                        # MCP SDK 的 CallToolResult 使用 isError 字段，
+                        # 直连代理在响应处理中需要统一字段名（#4202）。
                         if is_direct_proxy:
                             tool_result = self._coerce_to_tool_result(tool_call_result)
                             success = not tool_result.is_error
@@ -7502,8 +7502,8 @@ class ToolService(BaseService):
                             dump = tool_call_result.model_dump(by_alias=True, mode="json")
                             logger.debug("Tool call result dump: %s", dump)
                             content = dump.get("content", [])
-                            # Accept both alias and pythonic names for structured content
-                            # Use explicit None check to preserve empty dicts (valid MCP responses)
+                            # 兼容结构化内容的协议字段名和 Python 字段名。
+                            # 显式检查 None，以保留合法的空字典响应。
                             structured = dump.get("structuredContent")
                             if structured is None:
                                 structured = dump.get("structured_content")
@@ -7514,13 +7514,13 @@ class ToolService(BaseService):
                             try:
                                 filtered_response = await asyncio.to_thread(apply_response_filter, content, tool_jsonpath_filter)
                             except ResponseFilterError as exc:
-                                # A failed filter is a failed invocation, never tool output.
+                                # 将过滤失败作为调用错误返回。
                                 filtered_response = _filter_error_content(exc, name)
                                 is_err = True
                                 structured = None
                             else:
                                 if tool_jsonpath_filter:
-                                    # The filter replaces the whole response, structured content included.
+                                    # 过滤结果替换整个响应，包括结构化内容。
                                     filtered_response = _as_content_blocks(filtered_response)
                                     structured = None
                             tool_result = ToolResult(content=filtered_response, structured_content=structured, is_error=is_err, meta=getattr(tool_call_result, "meta", None))

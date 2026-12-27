@@ -143,13 +143,25 @@ logger = logging_service.get_logger(__name__)
 
 
 def _parse_mcp_scope_headers(scope: Scope) -> dict[str, str]:
-    """Extract and normalise HTTP headers from an ASGI scope into a lowercase str dict.
+    """从 ASGI 上下文提取 HTTP 请求头，并将名称转为小写。
+
+    scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/servers/123/mcp",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"gateway.example.com"),
+                (b"origin", b"https://console.example.com"),
+                (b"content-type", b"application/json"),
+            ],
+        }
 
     Args:
-        scope: ASGI scope dict.
+        scope: ASGI 上下文字典。
 
     Returns:
-        Dict mapping lowercase header name to decoded value.
+        从小写请求头名称到解码后的字符串值的映射。
     """
     result: dict[str, str] = {}
     for item in scope.get("headers") or []:
@@ -158,23 +170,25 @@ def _parse_mcp_scope_headers(scope: Scope) -> dict[str, str]:
         name, value = item
         if not isinstance(name, (bytes, bytearray)) or not isinstance(value, (bytes, bytearray)):
             continue
+        # 字节数据转成字符串
         result[name.decode("latin-1").lower()] = value.decode("latin-1")
+    # {"host": "gateway.example.com", "origin": "https://console.example.com"}
     return result
 
 
 def _check_mcp_origin(origin: Optional[str]) -> bool:
-    """Return True when the Origin header is allowed for MCP Streamable HTTP ingress.
+    """检查 MCP Streamable HTTP 入口是否允许该 Origin。
 
-    Missing Origin (``None``) is always accepted. An empty-string Origin is treated as
-    present-and-must-match. When ``mcp_allowed_origins`` is empty, all origins are
-    accepted (opt-in enforcement). Otherwise the origin must be an exact member of the
-    configured set or the request must be rejected with HTTP 403.
+    请求缺少 Origin 时直接放行，空字符串算作已提供。
+    mcp_allowed_origins 为空时允许所有来源。
+    启用允许列表后，已提供的 Origin 必须完全匹配其中一项。
+    匹配失败时，入口返回 HTTP 403。
 
     Args:
-        origin: Value of the Origin header, or None when absent.
+        origin: Origin 请求头的值，缺少该请求头时为 None。
 
     Returns:
-        True when the request should proceed, False when it must be rejected.
+        允许请求时返回 True，拒绝请求时返回 False。
     """
     if origin is None:
         return True
@@ -183,34 +197,30 @@ def _check_mcp_origin(origin: Optional[str]) -> bool:
     return origin in settings.mcp_allowed_origins
 
 
-# Loopback hostname literals. Port is stripped before the check.
-# A DNS-rebound page cannot control the loopback address in Host; only genuine
-# same-host callers (e.g. test_server_handshake in-process self-calls) send these.
+# 用于匹配的回环主机名和地址。检查前先去掉端口。
+# 允许同一主机上的调用使用这些值，例如 test_server_handshake 的进程内调用。
 _LOOPBACK_HOSTNAMES: frozenset[str] = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 
 
 def _check_mcp_host(host: Optional[str]) -> bool:
-    """Return True when the Host header is allowed for MCP Streamable HTTP ingress.
+    """检查 MCP Streamable HTTP 入口是否允许该 Host。
 
-    Missing Host (``None``) is always accepted. An empty-string Host is treated as
-    present-and-must-match. Loopback literals (``127.0.0.1``, ``localhost``,
-    ``[::1]``) are always accepted regardless of the allowlist — in-process
-    self-calls (e.g. ``test_server_handshake``) send these and a DNS-rebound page
-    cannot forge a loopback hostname in ``Host``. When ``mcp_allowed_hosts`` is
-    empty all other hosts are accepted (opt-in enforcement). Otherwise the host
-    must be an exact member of the configured set or the request is rejected.
+    请求缺少 Host 时直接放行，空字符串算作已提供。
+    回环主机名和地址始终允许，以支持 test_server_handshake 等进程内调用。
+    mcp_allowed_hosts 为空时允许其他主机。
+    启用允许列表后，其他已提供的 Host 必须完全匹配其中一项。
 
     Args:
-        host: Value of the Host header, or None when absent.
+        host: Host 请求头的值，缺少该请求头时为 None。
 
     Returns:
-        True when the request should proceed, False when it must be rejected.
+        允许请求时返回 True，拒绝请求时返回 False。
     """
     if host is None:
         return True
-    # Strip port suffix (host:port or [::1]:port) before loopback check.
+    # 检查回环地址前，移除 host:port 或 [::1]:port 中的端口后缀。
     bare = host.rsplit(":", 1)[0] if ":" in host else host
-    # De-bracket IPv6 literals: "[::1]" → "::1"
+    # 移除 IPv6 地址两侧的方括号，将 "[::1]" 转为 "::1"。
     if bare.startswith("[") and bare.endswith("]"):
         bare = bare[1:-1]
     if bare in _LOOPBACK_HOSTNAMES:
@@ -221,31 +231,29 @@ def _check_mcp_host(host: Optional[str]) -> bool:
 
 
 class MCPOriginHostGate:
-    """ASGI gate that enforces MCP Origin/Host allowlists at the public /mcp mount.
+    """在公开的 /mcp 挂载入口检查 Origin 和 Host 允许列表。
 
-    Runs before ingress dispatch so the check is not duplicated per-transport.
+    在传输入口分发前统一检查请求头，各传输层共用这一处检查。
 
-    When session-affinity is enabled, loopback-sourced requests carrying
-    ``x-forwarded-internally: true`` are also bypassed (worker-to-worker routing).
-    The bypass is gated on affinity being enabled so a DNS-rebound page on loopback
-    cannot spoof the header when affinity is off (the default).
+    启用会话亲和性后，允许来自回环地址且带有内部转发标记的工作进程请求
+    跳过这两项检查。会话亲和性默认关闭，此时所有 HTTP 请求都检查请求头。
     """
 
     def __init__(self, app: Any) -> None:
-        """Wrap an ASGI application with the Origin/Host gate.
+        """为下游 ASGI 应用添加 Origin 和 Host 检查。
 
         Args:
-            app: Downstream ASGI callable.
+            app: 检查通过后调用的下游 ASGI 应用。
         """
         self._app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        """Enforce Origin/Host allowlists before dispatching to the wrapped app.
+        """检查 Origin 和 Host，并将通过检查的请求交给下游应用。
 
         Args:
-            scope: ASGI scope dict.
-            receive: ASGI receive callable.
-            send: ASGI send callable.
+            scope: ASGI 上下文字典。
+            receive: 接收 ASGI 事件的函数。
+            send: 发送 ASGI 事件的函数。
         """
         if scope.get("type") != "http":
             await self._app(scope, receive, send)
@@ -253,12 +261,15 @@ class MCPOriginHostGate:
 
         hdrs = _parse_mcp_scope_headers(scope)
         _client = scope.get("client")
+        # 如果中间经过代理或容器网络，网关看到的来源 IP 可能不同。
         _client_host = _client[0] if _client else None
         is_loopback_forward = settings.mcpgateway_session_affinity_enabled and _client_host in ("127.0.0.1", "::1") and hdrs.get("x-forwarded-internally") == "true"
 
         if not is_loopback_forward:
+            # hdrs = {"host": "gateway.example.com", "origin": "https://console.example.com"}
             _raw_origin: Optional[str] = hdrs.get("origin")
             _raw_host: Optional[str] = hdrs.get("host")
+
             if not _check_mcp_origin(_raw_origin):
                 logger.warning(
                     "MCPOriginHostGate: rejecting request — invalid Origin: %s",
@@ -471,7 +482,7 @@ completion_service: CompletionService = CompletionService()
 
 
 class ContextForgeMCPServer(Server[Any]):
-    """MCP server with ContextForge extension capability advertising."""
+    """向客户端声明 ContextForge 扩展能力的 MCP 服务端。"""
 
     def get_capabilities(
         self,
@@ -481,11 +492,11 @@ class ContextForgeMCPServer(Server[Any]):
         *,
         protocol_version: Optional[str] = None,
     ) -> types.ServerCapabilities:
-        """Return SDK capabilities plus enabled ContextForge MCP extensions.
+        """返回 SDK 提供的能力和已启用的 ContextForge MCP 扩展。
 
-        Modern protocol versions omit the logging capability. MCP 2026-07-28
-        deprecates it (SEP-2577), and ContextForge sends no request-scoped logs.
-        The SDK derives it from the legacy ``logging/setLevel`` handler only.
+        新版协议省略日志能力。MCP 2026-07-28 弃用该能力（SEP-2577）。
+        ContextForge 不发送请求范围内的日志。
+        SDK 只根据旧版的 logging/setLevel 处理函数声明此能力。
         """
         capabilities = super().get_capabilities(notification_options, experimental_capabilities, extensions, protocol_version=protocol_version)
         if protocol_version in MODERN_PROTOCOL_VERSIONS:
@@ -2317,17 +2328,17 @@ async def call_tool(
     inbound_input_responses = None
     inbound_request_state = None
     client_capabilities = None
-    # Extract _meta from request context if available
+    # 如果请求上下文可用，从中读取 _meta。
     try:
         ctx = mcp_app.request_context  # pylint: disable=no-member
         if ctx and ctx.meta is not None:
-            # MCP 2.0 RequestParamsMeta is a TypedDict (no model_dump); tolerate
-            # legacy model-shaped meta for tests that inject a Pydantic object.
+            # MCP 2.0 的 RequestParamsMeta 是 TypedDict，没有 model_dump()。
+            # 兼容旧版模型形式的元数据，以支持传入 Pydantic 对象的测试。
             meta_data = dict(ctx.meta) if isinstance(ctx.meta, dict) else ctx.meta.model_dump()
         if ctx:
             mrtr_allowed, inbound_input_responses, inbound_request_state, client_capabilities = _mrtr_intake(ctx)
     except LookupError:
-        # request_context might not be active in some edge cases (e.g. tests)
+        # 部分场景没有活动的 request_context，例如直接调用函数的测试。
         logger.debug("No active request context found")
 
     _reject_invalid_meta(meta_data)
@@ -2337,25 +2348,25 @@ async def call_tool(
     # First-Party
     from mcpgateway.auth_context import get_scoped_visibility_from_user_context  # pylint: disable=import-outside-toplevel
 
-    # Extract Layer-1 visibility filter from user context
+    # 从用户上下文提取第一层可见范围。
     user_email, token_teams = get_scoped_visibility_from_user_context(user_context)
 
-    # Enforce per-server OAuth requirement in permissive mode (defense-in-depth).
-    # When mcp_require_auth=True, the middleware already guarantees authentication.
-    # Note: OAuthEnforcementUnavailableError is intentionally uncaught here —
-    # the middleware (streamable_http_auth) catches it and returns 503.  If the
-    # middleware is somehow bypassed, an uncaught 500 is acceptable and will be
-    # logged by the ASGI server.
+    # 全局允许匿名请求时，仍要检查虚拟服务自身的 OAuth 要求。
+    # mcp_require_auth=True 时，中间件已经要求请求通过认证。
+    # 这里将 OAuthEnforcementUnavailableError 交给上层处理。
+    # streamable_http_auth 中间件捕获该异常并返回 503。
+    # 若调用绕过该中间件，未捕获的异常会返回 500，
+    # 并由 ASGI 服务记录。
     if not settings.mcp_require_auth:
         await _check_server_oauth_enforcement(server_id, user_context)
 
     if _should_enforce_streamable_rbac(user_context):
-        # Layer 1: Token scope cap
+        # 第一层检查令牌的权限范围。
         if not _check_scoped_permission(user_context, "tools.execute"):
             raise PermissionError(_ACCESS_DENIED_MSG)
-        # Layer 2: RBAC check
-        # Session tokens have no explicit team_id; check across all team-scoped roles.
-        # Mirrors the @require_permission decorator's check_any_team fallback (rbac.py:562-576).
+        # 第二层检查 RBAC 权限。
+        # 会话令牌没有显式的 team_id，因此检查所有团队角色。
+        # 这里与 @require_permission 的 check_any_team 回退规则一致。
         has_execute_permission = await _check_streamable_permission(
             user_context=user_context,
             permission="tools.execute",
@@ -2522,12 +2533,12 @@ async def call_tool(
             # Pool not initialized - execute locally
             pass
 
-    # Cross-hook plugin state sharing on /mcp (issue #3879).
+    # /mcp 请求中的插件钩子共享状态（#3879）。
     plugin_global_context, plugin_context_table = _get_plugin_contexts_or_none()
 
     try:
         async with get_db() as db:
-            # Use tool service for all tool invocations (handles direct_proxy internally)
+            # 将普通工具调用交给工具服务，它也处理服务层的 direct_proxy 分支。
             try:
                 result = await tool_service.invoke_tool(
                     db=db,
@@ -2549,14 +2560,14 @@ async def call_tool(
                 )
             finally:
                 await _drain_progress(progress_relay)
-            # A result may carry its data only in structuredContent; only an empty result on both counts is "no content".
+            # 结果可能仅包含 structuredContent。两种内容都缺失时才视为空结果。
             if not result or (not result.content and not isinstance(getattr(result, "structured_content", None), (dict, list, str, int, float, bool))):
                 logger.warning("No content returned by tool: %s", name)
                 return []
 
-            # Normalize unstructured content to MCP SDK types, preserving metadata (annotations, _meta, size)
-            # Helper to convert gateway Annotations to dict for MCP SDK compatibility
-            # (mcpgateway.common.models.Annotations != mcp_types.Annotations)
+            # 将非结构化内容转换为 MCP SDK 类型，并保留 annotations、_meta 和 size。
+            # 将网关的 Annotations 转为字典供 SDK 使用。
+            # mcpgateway.common.models.Annotations 与 mcp_types.Annotations 是不同的类型。
             def _convert_annotations(ann: Any) -> dict[str, Any] | None:
                 """Convert gateway Annotations to dict for MCP SDK compatibility.
 
@@ -4145,10 +4156,10 @@ async def _adapt_list_tools(ctx: Any, _params: Any = None) -> "types.ListToolsRe
 
 
 async def _adapt_call_tool(ctx: Any, params: Any) -> "types.CallToolResult":
-    """v2 (ctx, params) -> v1 call_tool(name, arguments) -> CallToolResult.
+    """把 v2 的 ctx 和 params 接入现有的 call_tool(name, arguments)。
 
-    v1 call_tool may return ``CallToolResult`` directly, a ``(content, structured)``
-    tuple, or a bare content list — handle each shape.
+    现有的 call_tool 可以返回 CallToolResult、(content, structured) 元组或内容列表。
+    适配层将这些格式统一为 CallToolResult，并直接转交 InputRequiredResult。
     """
     token = _v2_request_ctx.set(ctx)
     try:
@@ -4423,8 +4434,8 @@ async def _send_listen_teardown(ctx: Any) -> None:
             logger.debug("Listen teardown notification for %r not sent: %s", ctx.request_id, exc)
 
 
-# Register all handlers via the v2 add_request_handler API. set_logging_level
-# was already migrated to (_ctx, params) form so it registers directly.
+# 使用 v2 的 add_request_handler 注册所有处理函数。
+# set_logging_level 已接收 (_ctx, params)，可以直接注册。
 mcp_app.add_request_handler("server/discover", types.RequestParams, _adapt_discover_with_ttl_cache_scope)
 mcp_app.middleware.append(_legacy_initialize_instructions)
 mcp_app.add_request_handler("tools/list", types.PaginatedRequestParams, _adapt_list_tools)
@@ -5335,8 +5346,8 @@ async def _handle_get_stream(
 
 class SessionManagerWrapper:
     """
-    Wrapper class for managing the lifecycle of a StreamableHTTPSessionManager instance.
-    Provides start, stop, and request handling methods.
+    管理 StreamableHTTPSessionManager 的生命周期。
+    提供启动、关闭和处理请求的方法。
 
     Examples:
         >>> # Test SessionManagerWrapper initialization
@@ -5353,7 +5364,7 @@ class SessionManagerWrapper:
 
     def __init__(self) -> None:
         """
-        Initializes the session manager and the exit stack used for managing its lifecycle.
+        初始化会话管理器和负责管理其生命周期的退出栈。
 
         Examples:
             >>> # Test initialization
@@ -5365,12 +5376,12 @@ class SessionManagerWrapper:
         """
 
         if settings.use_stateful_sessions:
-            # Use Redis event store for single-worker stateful deployments
+            # 单工作进程的有状态部署可以使用 Redis 事件存储。
             if settings.cache_type == "redis" and settings.redis_url:
                 event_store = RedisEventStore(max_events_per_stream=settings.streamable_http_max_events_per_stream, ttl=settings.streamable_http_event_ttl)
                 logger.debug("Using RedisEventStore for stateful sessions (single-worker)")
             else:
-                # Fall back to in-memory for single-worker or when Redis not available
+                # 单工作进程部署没有可用的 Redis 时，使用内存事件存储。
                 event_store = InMemoryEventStore()
                 logger.warning("Using InMemoryEventStore - only works with single worker!")
             stateless = False
@@ -5384,7 +5395,7 @@ class SessionManagerWrapper:
             json_response=settings.json_response_enabled,
             stateless=stateless,
         )
-        # JSON mode answers in one body, so progress has no channel. Modern requests that ask for progress use this SSE manager instead.
+        # JSON 模式在一个响应体中返回结果。新版请求需要进度通知时使用 SSE 管理器。
         self.progress_session_manager: StreamableHTTPSessionManager | None = None
         if settings.json_response_enabled:
             self.progress_session_manager = StreamableHTTPSessionManager(app=mcp_app, event_store=None, json_response=False, stateless=True)
@@ -5392,7 +5403,7 @@ class SessionManagerWrapper:
 
     async def initialize(self) -> None:
         """
-        Starts the Streamable HTTP session manager context.
+        启动 Streamable HTTP 会话管理器的异步上下文。
 
         Examples:
             >>> # Test initialize method exists
@@ -5409,7 +5420,7 @@ class SessionManagerWrapper:
 
     async def shutdown(self) -> None:
         """
-        Gracefully shuts down the Streamable HTTP session manager.
+        通过退出栈正常关闭 Streamable HTTP 会话管理器。
 
         Examples:
             >>> # Test shutdown method exists
@@ -5424,27 +5435,23 @@ class SessionManagerWrapper:
 
     @staticmethod
     async def _validate_server_id(match: "re.Match[str] | None", path: str, scope: Scope, receive: Receive, send: Send) -> str | None:
-        """Validate and resolve the server_id from the request path.
+        """根据请求路径解析并校验虚拟服务的 server_id。
 
         Args:
-            match: Result of ``_SERVER_ID_RE.search(path)``.
-            path: Original request path (``scope["modified_path"]``).
-            scope: ASGI scope dict.
-            receive: ASGI receive callable.
-            send: ASGI send callable.
+            match: ``_SERVER_ID_RE.search(path)`` 的结果。
+            path: ``scope["modified_path"]`` 中保留的虚拟服务路径或全局入口路径。
+            scope: ASGI 上下文字典。
+            receive: 接收 ASGI 事件的函数。
+            send: 发送 ASGI 事件的函数。
 
         Returns:
-            The validated server_id string, ``None`` when the path is
-            not server-scoped (legitimate global ``/mcp``), or the
-            sentinel ``_REJECT`` when an error response has already been
-            sent and the caller should return immediately.
+            虚拟服务存在时返回 server_id。全局 ``/mcp`` 入口返回 ``None``。
+            已发送错误响应时返回 ``_REJECT``，调用方应立即结束处理。
         """
         if match:
             server_id = match.group("server_id")
-            # SECURITY: Validate that the server_id exists in the database
-            # to prevent unauthorized access via invalid server IDs.
-            # Uses the shared BaseService.entity_exists() for a lightweight
-            # EXISTS check — no row data is loaded.
+            # 检查数据库中是否存在该虚拟服务，防止无效 ID 绕过访问限制。
+            # BaseService.entity_exists() 使用 EXISTS 查询，只检查记录是否存在。
             try:
                 # First-Party
                 from mcpgateway.services.server_service import server_service as _server_svc  # pylint: disable=import-outside-toplevel,no-name-in-module
@@ -5462,33 +5469,31 @@ class SessionManagerWrapper:
                 return _REJECT
             return server_id
 
-        # SECURITY (defense-in-depth): If the path looks server-scoped but
-        # the primary regex didn't capture a server_id (e.g. empty segment
-        # /servers//mcp, or an encoding edge case), reject immediately
-        # rather than falling through to unscoped global behaviour (#3891).
+        # 再检查一次虚拟服务路径。路径指向虚拟服务却无法提取 ID 时立即拒绝。
+        # 这样可以防止空 ID 或编码异常的请求落入全局入口（#3891）。
         if _SERVER_SCOPED_PATH_RE.search(path):
             logger.warning("Server-scoped MCP path with unparseable server ID rejected: %s", path)
             response = ORJSONResponse({"detail": "Invalid server identifier"}, status_code=404)
             await response(scope, receive, send)
             return _REJECT
 
-        return None  # Legitimate unscoped /mcp path
+        return None  # 合法的全局 /mcp 入口。
 
     async def handle_streamable_http(  # noqa: PLR0911,PLR0912,PLR0915 — pylint: disable=too-many-return-statements,too-many-branches,too-many-statements,too-many-locals
         self, scope: Scope, receive: Receive, send: Send
     ) -> None:
         """
-        Forwards an incoming ASGI request to the streamable HTTP session manager.
+        将收到的 ASGI 请求交给 Streamable HTTP 会话管理器。
 
         Args:
-            scope (Scope): ASGI scope object containing connection information.
-            receive (Receive): ASGI receive callable.
-            send (Send): ASGI send callable.
+            scope (Scope): 包含连接信息的 ASGI 上下文。
+            receive (Receive): 接收 ASGI 事件的函数。
+            send (Send): 发送 ASGI 事件的函数。
 
         Raises:
-            Exception: Any exception raised during request handling is logged.
+            Exception: 请求处理失败时记录异常，并抛出未处理的异常。
 
-        Logs any exceptions that occur during request handling.
+        根据请求类型、会话和虚拟服务上下文选择处理路径。
 
         Examples:
             >>> # Test handle_streamable_http method exists
@@ -5504,28 +5509,25 @@ class SessionManagerWrapper:
             >>> list(sig.parameters.keys())
             ['scope', 'receive', 'send']
         """
-        # Entry marker: zero-duration span so traces reveal how much time passed
-        # between the request root span and the transport handler actually
-        # beginning execution (event-loop / middleware scheduling delay).
+        # 用零时长 span 标记传输层的开始时间。
+        # 将它与请求根 span 对比，可观察事件循环和中间件调度的延迟。
         with create_span("mcp.transport.enter", {"http.route": scope.get("path", "")}):
             pass
 
         path = scope["modified_path"]
-        # Uses precompiled regex for server ID extraction
+        # 用预编译正则表达式提取虚拟服务 ID。
         match = _SERVER_ID_RE.search(path)
 
-        # Extract request headers from scope (ASGI provides bytes; normalize to lowercase for lookup).
+        # 解码 ASGI 请求头，将名称转为小写以便查找。
         headers = _parse_mcp_scope_headers(scope)
 
-        # Internal-forward bypass: only valid when session-affinity is enabled (the sole code path
-        # that sets x-forwarded-internally). Gate on loopback source to prevent external spoofing.
-        # Origin/Host checks are enforced at the /mcp mount level (MCPOriginHostGate),
-        # so the logic is not duplicated here.
+        # 启用会话亲和性时，只从回环地址接收带内部转发标记的请求。
+        # Origin 和 Host 已由 /mcp 挂载点的 MCPOriginHostGate 统一检查。
         _client = scope.get("client")
         _client_host = _client[0] if _client else None
         is_internally_forwarded = settings.mcpgateway_session_affinity_enabled and _client_host in ("127.0.0.1", "::1") and headers.get("x-forwarded-internally") == "true"
 
-        # Log session info for debugging stateful sessions
+        # 记录会话信息，便于排查有状态会话问题。
         mcp_session_id = catalog_session_id(headers) or "not-provided"
         if mcp_session_id != "not-provided":
             set_trace_session_id(mcp_session_id)
@@ -5533,12 +5535,10 @@ class SessionManagerWrapper:
         query_string = scope.get("query_string", b"").decode("utf-8")
         logger.debug("[STATEFUL] Streamable HTTP %s %s | MCP-Session-Id: %s | Query: %s | Stateful: %s", method, path, mcp_session_id, query_string, settings.use_stateful_sessions)
 
-        # Note: mcp-session-id from client is used for gateway-internal session affinity
-        # routing (stored in request_headers_var), but is NOT renamed or forwarded to
-        # upstream servers - it's a gateway-side concept, not an end-to-end semantic header
+        # 客户端提供的 mcp-session-id 保存在 request_headers_var 中。
+        # 这个会话 ID 仅供网关内部进行亲和性分发使用。
 
-        # Multi-worker session affinity: check if we should forward to another worker
-        # This must happen BEFORE the SDK's session manager handles the request
+        # 在 SDK 会话管理器接管之前，检查是否需要转发给另一个工作进程。
 
         if settings.mcpgateway_session_affinity_enabled and mcp_session_id != "not-provided":
             try:
@@ -5549,23 +5549,19 @@ class SessionManagerWrapper:
                     logger.debug("Invalid MCP session id on Streamable HTTP request, skipping affinity")
                     mcp_session_id = "not-provided"
             except Exception as exc:
-                # A real failure here (pool import broken, DB/Redis timeout in
-                # a future validator) would otherwise be silently rendered as
-                # the #4205 405 with no log line. Warn at least once per
-                # request so ops can correlate a 405 storm with the root
-                # cause; we still fall through to treat the session as
-                # unprovided (the safe behaviour) rather than 5xx'ing.
+                # 如果会话池导入或会话校验失败，记录警告，便于排查 405（#4205）。
+                # 后续继续按未提供会话处理。
                 logger.warning(
                     "Session id validation failed; treating request as session-less: %s",
                     exc,
                 )
                 mcp_session_id = "not-provided"
 
-        # Log session manager ID for debugging
+        # 记录会话管理器 ID，便于调试。
         logger.debug("[SESSION_MGR_DEBUG] Manager ID: %s", id(self.session_manager))
 
-        # Enforce server access parity for server-scoped Streamable HTTP MCP routes.
-        # This mirrors /servers/{id}/sse and /servers/{id}/message guards.
+        # 对带虚拟服务 ID 的 Streamable HTTP 路由检查服务访问权限。
+        # 检查规则与 /servers/{id}/sse 和 /servers/{id}/message 一致。
         user_context = user_context_var.get()
         if match and _should_enforce_streamable_rbac(user_context):
             _server_id = match.group("server_id")
@@ -5582,31 +5578,22 @@ class SessionManagerWrapper:
                 await response(scope, receive, send)
                 return
 
-        # SECURITY: Validate server existence early — before affinity routing
-        # can shortcut to /rpc, which checks token scoping but not server
-        # existence.  Without this, nonexistent server IDs that reach the
-        # affinity branches would bypass the 404 and get empty-scoped results.
+        # 在会话亲和性分支将请求交给 /rpc 之前，先验证虚拟服务是否存在。
+        # /rpc 检查令牌范围，因此这里负责为不存在的虚拟服务返回 404。
         validated = await self._validate_server_id(match, path, scope, receive, send)
         if validated is _REJECT:
             return
 
-        # GET /mcp: server→client stream per MCP Streamable HTTP spec
-        # ("Listening for messages from the server"). Three short-circuit
-        # rejections live here, then the spec-conformant SSE handler takes
-        # over (ADR-052).
+        # GET /mcp 按 MCP Streamable HTTP 规范打开从服务端到客户端的流（ADR-052）。
+        # 先检查下面的拒绝条件，通过后交给 SSE 处理函数。
         #
-        # Rejections preserved from the #4205 era:
-        #   * stateful sessions disabled globally → 405
-        #     (no event-store infrastructure to anchor a stream against)
-        #   * no Mcp-Session-Id → 405
-        #     (the spec requires a session for the GET stream)
-        # Plus one operator kill switch:
-        #   * mcp_get_stream_enabled=False → 405 (deliberate disable)
+        # 以下情况返回 405（#4205）：
+        #   * 全局关闭有状态会话，缺少支持该流的事件存储。
+        #   * 缺少 Mcp-Session-Id，GET 流需要关联会话。
+        #   * 管理员通过 mcp_get_stream_enabled=False 关闭 GET 流。
         #
-        # All emit `Allow: POST, DELETE` so the client knows the resource is
-        # real. Placed after server-id validation and RBAC so bogus server
-        # IDs still 404 and unauthorized callers still 403 before we
-        # advertise the endpoint.
+        # 这些响应都包含 `Allow: POST, DELETE`，向客户端说明其他可用方法。
+        # 先执行虚拟服务和 RBAC 检查，以便优先返回 404 或 403。
         if method == "GET" and (not settings.use_stateful_sessions or not settings.mcp_get_stream_enabled or mcp_session_id == "not-provided"):
             if not settings.use_stateful_sessions:
                 detail = "Stateful sessions disabled on this gateway; passive SSE stream is not available."
@@ -5618,10 +5605,8 @@ class SessionManagerWrapper:
                 detail = "Passive SSE stream requires an Mcp-Session-Id from a prior initialize."
                 reject_outcome = "no_session_id"
             transport_get_rejected_counter.labels(outcome=reject_outcome).inc()
-            # Log level split by reason: stateful-disabled and feature-disabled
-            # are operator-facing config conditions (warn); missing session id
-            # is routine probing from strict MCP clients before `initialize`
-            # and would flood info-level logs (debug).
+            # 配置关闭有状态会话或 GET 流时记录警告。
+            # 客户端在 `initialize` 前探测入口时常缺少会话 ID，只记录调试日志。
             if reject_outcome == "stateful_disabled":
                 logger.warning("Rejecting GET %s with 405 — stateful sessions disabled", path)
             elif reject_outcome == "feature_disabled":
@@ -5636,15 +5621,10 @@ class SessionManagerWrapper:
             await response(scope, receive, send)
             return
 
-        # GET /mcp with a valid session — spec-conformant SSE stream.
+        # GET /mcp 带有有效会话时，打开符合规范的 SSE 流。
         if method == "GET":
-            # Gate on session ownership before opening the SSE channel.
-            # Without this, any authenticated caller who knows another
-            # user's Mcp-Session-Id can subscribe to that session's
-            # server-initiated traffic (notifications, sampling, progress
-            # events) — and can also pin the rightful owner out of the
-            # single-listener slot until TTL expiry. Mirrors the gate
-            # that POST and DELETE already apply downstream.
+            # 打开 SSE 通道前检查会话所有权，与 POST 和 DELETE 的规则一致。
+            # 这可以保护会话中的通知、采样和进度事件，并为所有者保留监听位置。
             session_allowed, deny_status, deny_detail = await _validate_streamable_session_access(
                 mcp_session_id=mcp_session_id,
                 user_context=user_context,
@@ -5671,9 +5651,7 @@ class SessionManagerWrapper:
             )
             return
 
-        # Deterministic stateful lifecycle close:
-        # When a valid MCP session ID is provided for DELETE, perform explicit
-        # ownership-checked teardown instead of relying on SDK manager behavior.
+        # DELETE 携带有效会话 ID 时，检查所有权并显式关闭该有状态会话。
         if method == "DELETE" and settings.use_stateful_sessions and mcp_session_id != "not-provided":
             status_code, payload = await _close_streamable_http_session(
                 mcp_session_id=mcp_session_id,
@@ -5685,18 +5663,17 @@ class SessionManagerWrapper:
         if is_internally_forwarded:
             logger.debug("[HTTP_AFFINITY_FORWARDED] Received forwarded request | Method: %s | Session: %s", method, mcp_session_id)
 
-            # Only route POST requests with JSON-RPC body to /rpc
-            # DELETE and other methods should return success (session cleanup is local)
+            # 只把含 JSON-RPC 请求体的 POST 交给 /rpc。
+            # DELETE 等方法直接返回成功，会话清理在本地完成。
             if method != "POST":
                 logger.debug("[HTTP_AFFINITY_FORWARDED] Non-POST method, returning 200 OK")
                 await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
                 await send({"type": "http.response.body", "body": b'{"jsonrpc":"2.0","result":{}}'})
                 return
 
-            # For POST requests, bypass SDK session manager and use /rpc directly
-            # This avoids SDK's session cleanup issues while maintaining stateful upstream connections
+            # POST 直接交给 /rpc，以保留有状态的后端连接并避开 SDK 的会话清理问题。
             try:
-                # Read request body
+                # 读取请求体。
                 body_parts = []
                 while True:
                     message = await receive()
@@ -5728,37 +5705,35 @@ class SessionManagerWrapper:
                     await response(scope, receive, send)
                     return
 
-                # Notifications don't need /rpc routing - just acknowledge
+                # 通知只需确认收到，无需交给 /rpc。
                 if rpc_method.startswith("notifications/"):
                     logger.debug("[HTTP_AFFINITY_FORWARDED] Notification, returning 202 Accepted")
                     await send({"type": "http.response.start", "status": 202, "headers": []})
                     await send({"type": "http.response.body", "body": b""})
                     return
 
-                # Inject server_id from URL path into params for /rpc routing
+                # 将路径中的 server_id 加入 params，供 /rpc 分发使用。
                 if match:
                     server_id = match.group("server_id")
                     if not isinstance(json_body.get("params"), dict):
                         json_body["params"] = {}
                     json_body["params"]["server_id"] = server_id
-                    # Re-serialize body with injected server_id
+                    # 加入 server_id 后，重新序列化请求体。
                     body = orjson.dumps(json_body)
                     logger.debug("[HTTP_AFFINITY_FORWARDED] Injected server_id %s into /rpc params", server_id)
 
                 rpc_headers = {
                     "content-type": "application/json",
-                    "x-mcp-session-id": mcp_session_id,  # Pass session for upstream affinity
-                    "x-forwarded-internally": "true",  # Prevent infinite forwarding loops
+                    "x-mcp-session-id": mcp_session_id,  # 传递会话 ID，以复用对应的后端会话。
+                    "x-forwarded-internally": "true",  # 标记内部转发，避免循环转发。
                 }
-                # Preserve the inbound gateway auth header (default: Authorization,
-                # or AUTH_HEADER_NAME when customized) so the CSRF bearer short-circuit
-                # keys on it. The trusted endpoint itself authenticates via the encoded
-                # auth context, not this header; hardcoding "authorization" would drop
-                # auth on deployments using a custom AUTH_HEADER_NAME.
+                # 保留配置的认证请求头，供 CSRF 中间件识别 Bearer 令牌。
+                # 默认名称为 Authorization，部署也可通过 AUTH_HEADER_NAME 自定义。
+                # 受信任端点根据编码后的认证上下文确认调用方身份。
                 _gw_auth_lower = _resolve_auth_header_name(settings).lower()
                 if _gw_auth_lower in headers:
                     rpc_headers[_gw_auth_lower] = headers[_gw_auth_lower]
-                # Forward passthrough headers for upstream MCP servers (see #3640).
+                # 保留可透传给后端 MCP 服务的请求头（#3640）。
                 # First-Party
                 from mcpgateway.auth_context import encode_internal_mcp_auth_context  # pylint: disable=import-outside-toplevel
                 from mcpgateway.utils.passthrough_headers import safe_extract_and_filter_for_loopback  # pylint: disable=import-outside-toplevel
@@ -5767,15 +5742,13 @@ class SessionManagerWrapper:
                 if gateway_id := extract_gateway_id_from_headers(headers):
                     rpc_headers[GATEWAY_ID_HEADER.lower()] = gateway_id
 
-                # Dispatch IN-PROCESS to the trusted internal endpoint so it executes in
-                # this worker (the session owner) rather than scattering over the shared
-                # socket. The edge identity established on this request is encoded and
-                # carried as the auth context; this is in-process (no Redis hop), so no
-                # signature is required.
+                # 在当前工作进程内调用受信任的内部端点，确保请求由会话所属进程处理。
+                # 将入口确认的身份编码到认证上下文。
+                # 调用在同一进程内完成，无需经过 Redis 或签名。
                 encoded_auth_context = encode_internal_mcp_auth_context(get_streamable_http_auth_context())
                 response = await post_rpc_in_process(content=body, headers=rpc_headers, timeout=30.0, auth_context=encoded_auth_context)
 
-                # Return response to client
+                # 将响应发回客户端。
                 response_headers = [
                     (b"content-type", b"application/json"),
                 ]
@@ -5799,18 +5772,17 @@ class SessionManagerWrapper:
                 return
             except Exception as e:
                 logger.error("[HTTP_AFFINITY_FORWARDED] Error routing to /rpc: %s", e)
-                # Fall through to SDK handling as fallback
+                # 由后续的 SDK 路径继续处理。
 
         if settings.mcpgateway_session_affinity_enabled and settings.use_stateful_sessions and mcp_session_id != "not-provided" and not is_internally_forwarded:
             try:
-                # First-Party - lazy import to avoid circular dependencies
+                # 延迟导入，避免循环依赖。
                 # First-Party
                 from mcpgateway.services.session_affinity import get_session_affinity, get_worker_id  # pylint: disable=import-outside-toplevel
 
                 pool = get_session_affinity()
                 with create_span("mcp.affinity.check", {"mcp.session_id": mcp_session_id[:8], "mcp.affinity.worker_id": get_worker_id()}) as affinity_span:
-                    # The span wraps the Redis owner lookup itself — that round-trip
-                    # is the latency this instrumentation exists to measure.
+                    # 用 span 记录从 Redis 查询会话所属工作进程的往返耗时。
                     owner = await pool.get_session_owner(mcp_session_id)
                     if affinity_span is not None:
                         set_span_attribute(affinity_span, "mcp.affinity.owner", owner or "none")
@@ -5818,18 +5790,17 @@ class SessionManagerWrapper:
                 logger.debug("[HTTP_AFFINITY_CHECK] Worker %s | Session %s... | Owner from Redis: %s", get_worker_id(), mcp_session_id[:8], owner)
 
                 if owner and owner != get_worker_id():
-                    # Session owned by another worker - forward the entire HTTP request
+                    # 会话属于另一个工作进程时，转发完整的 HTTP 请求。
                     logger.info("[HTTP_AFFINITY] Worker %s | Session %s... | Owner: %s | Forwarding HTTP request", get_worker_id(), mcp_session_id[:8], owner)
 
-                    # Package the edge-validated identity so the owner can dispatch via
-                    # the trusted internal /_internal/mcp/rpc endpoint without
-                    # re-authenticating, letting OAuth and public-only sessions survive.
+                    # 封装入口已验证的身份，供会话所属进程调用 /_internal/mcp/rpc。
+                    # 内部端点沿用该认证上下文，保留 OAuth 和仅限公开资源的会话范围。
                     # First-Party
                     from mcpgateway.auth_context import encode_internal_mcp_auth_context  # pylint: disable=import-outside-toplevel
 
                     encoded_auth_context = encode_internal_mcp_auth_context(get_streamable_http_auth_context())
 
-                    # Read request body
+                    # 读取请求体。
                     body_parts = []
                     while True:
                         message = await receive()
@@ -5841,7 +5812,7 @@ class SessionManagerWrapper:
                             return
                     body = b"".join(body_parts)
 
-                    # Forward to owner worker
+                    # 转发给会话所属的工作进程。
                     with create_span("mcp.affinity.forward_http", {"mcp.session_id": mcp_session_id[:8], "mcp.affinity.owner": owner}):
                         response = await pool.forward_to_owner(
                             owner_worker_id=owner,
@@ -5855,11 +5826,9 @@ class SessionManagerWrapper:
                         )
 
                     if response:
-                        # Send forwarded response back to client
-                        # Note: Content-Length is NOT manually added to allow compression
-                        # middleware to set it correctly after compression (issue #5457).
-                        # We filter out transfer-encoding, content-encoding, and content-length
-                        # from the forwarded headers to let the middleware handle them.
+                        # 把转发结果发回客户端。
+                        # 移除转发响应中的传输编码、内容编码和内容长度响应头。
+                        # 压缩中间件负责在压缩后设置正确的 Content-Length（#5457）。
                         response_headers = [(k.encode(), v.encode()) for k, v in response["headers"].items() if k.lower() not in ("transfer-encoding", "content-encoding", "content-length")]
 
                         await send(
@@ -5878,16 +5847,15 @@ class SessionManagerWrapper:
                         logger.debug("[HTTP_AFFINITY] Worker %s | Session %s... | Forwarded response sent to client", get_worker_id(), mcp_session_id[:8])
                         return
 
-                    # Forwarding failed - fall through to local handling
-                    # This may result in "session not found" but it's better than no response
+                    # 转发失败后继续尝试本地处理，客户端可能收到会话未找到的响应。
                     logger.debug("[HTTP_AFFINITY] Worker %s | Session %s... | Forwarding failed, falling back to local", get_worker_id(), mcp_session_id[:8])
 
                 elif owner == get_worker_id() and method == "POST":
-                    # We own this session - route POST requests to /rpc to avoid SDK session issues
-                    # The SDK's _server_instances gets cleared between requests, so we can't rely on it
+                    # 当前工作进程持有会话时，由 /rpc 处理 POST。
+                    # SDK 的 _server_instances 会在请求之间清空，不能用它保存该会话。
                     logger.debug("[HTTP_AFFINITY_LOCAL] Worker %s | Session %s... | Owner is us, routing to /rpc", get_worker_id(), mcp_session_id[:8])
 
-                    # Read request body
+                    # 读取请求体。
                     body_parts = []
                     while True:
                         message = await receive()
@@ -5905,7 +5873,7 @@ class SessionManagerWrapper:
                         await send({"type": "http.response.body", "body": b""})
                         return
 
-                    # Parse JSON-RPC and route to /rpc
+                    # 解析 JSON-RPC，并将请求交给 /rpc。
                     try:
                         json_body = orjson.loads(body)
                         rpc_method = json_body.get("method", "")
@@ -5921,28 +5889,26 @@ class SessionManagerWrapper:
                             await response(scope, receive, send)
                             return
 
-                        # Notifications don't need /rpc routing
+                        # 通知只需确认收到，无需交给 /rpc。
                         if rpc_method.startswith("notifications/"):
                             logger.debug("[HTTP_AFFINITY_LOCAL] Notification, returning 202 Accepted")
                             await send({"type": "http.response.start", "status": 202, "headers": []})
                             await send({"type": "http.response.body", "body": b""})
                             return
 
-                        # Inject server_id from URL path into params for /rpc routing
+                        # 将路径中的 server_id 加入 params，供 /rpc 分发使用。
                         if match:
                             server_id = match.group("server_id")
                             if not isinstance(json_body.get("params"), dict):
                                 json_body["params"] = {}
                             json_body["params"]["server_id"] = server_id
-                            # Re-serialize body with injected server_id
+                            # 加入 server_id 后，重新序列化请求体。
                             body = orjson.dumps(json_body)
                             logger.debug("[HTTP_AFFINITY_LOCAL] Injected server_id %s into /rpc params", server_id)
 
-                        # Owner-direct path: dispatch to the trusted internal
-                        # /_internal/mcp/rpc endpoint via the shared helper (carries trust
-                        # headers, edge auth context, and the active W3C trace context),
-                        # so OAuth and public-only sessions are honored without
-                        # re-authenticating against public /rpc (JWTs/cookies only).
+                        # 使用共享函数调用内部端点 /_internal/mcp/rpc。
+                        # 调用携带内部信任请求头、入口认证上下文和当前 W3C 跟踪上下文。
+                        # 这样可保留 OAuth 和仅限公开资源的会话范围，沿用入口认证结果。
                         # First-Party
                         from mcpgateway.auth_context import encode_internal_mcp_auth_context  # pylint: disable=import-outside-toplevel
                         from mcpgateway.utils.passthrough_headers import safe_extract_and_filter_for_loopback  # pylint: disable=import-outside-toplevel
@@ -5951,22 +5917,19 @@ class SessionManagerWrapper:
                             "content-type": "application/json",
                             "x-mcp-session-id": mcp_session_id,
                         }
-                        # Preserve the bearer under the configured auth header (AUTH_HEADER_NAME),
-                        # not a hardcoded "authorization": the CSRF bearer short-circuit keys on
-                        # the configured header, so a custom header would otherwise be dropped.
-                        # This is defense-in-depth; the endpoint trusts the auth-context above.
+                        # 在 AUTH_HEADER_NAME 指定的请求头中保留 Bearer 令牌。
+                        # CSRF 中间件按该配置读取令牌，内部端点使用前面构造的认证上下文。
                         _auth_header_name = _resolve_auth_header_name(settings).lower()
                         _original_auth = headers.get(_auth_header_name) or headers.get(_resolve_auth_header_name(settings))
                         if _original_auth:
                             rpc_headers[_auth_header_name] = _original_auth
-                        # Forward passthrough headers for upstream MCP servers (see #3640).
+                        # 保留可透传给后端 MCP 服务的请求头（#3640）。
                         rpc_headers.update(safe_extract_and_filter_for_loopback(headers))
                         if gateway_id := extract_gateway_id_from_headers(headers):
                             rpc_headers[GATEWAY_ID_HEADER.lower()] = gateway_id
 
-                        # Dispatch in-process so the request runs on this worker, the
-                        # session owner that holds the bound upstream session, instead of
-                        # looping back over the shared socket to a random worker.
+                        # 在当前进程内分发，确保由持有后端会话的工作进程处理。
+                        # 经共享套接字转发可能把请求送到其他进程。
                         response = await post_rpc_in_process(
                             content=body,
                             headers=rpc_headers,
@@ -5974,8 +5937,7 @@ class SessionManagerWrapper:
                             auth_context=encode_internal_mcp_auth_context(get_streamable_http_auth_context()),
                         )
 
-                        # Note: Content-Length is NOT manually set to allow compression
-                        # middleware to set it correctly after compression (issue #5457)
+                        # 由压缩中间件在压缩后设置 Content-Length（#5457）。
                         response_headers = [
                             (b"content-type", b"application/json"),
                             (b"mcp-session-id", mcp_session_id.encode()),
@@ -5998,43 +5960,39 @@ class SessionManagerWrapper:
                         return
                     except Exception as e:
                         logger.error("[HTTP_AFFINITY_LOCAL] Error routing to /rpc: %s", e)
-                        # Fall through to SDK handling as fallback
+                        # 由后续的 SDK 路径继续处理。
 
             except RuntimeError:
-                # Pool not initialized - proceed with local handling
+                # 会话池尚未初始化，继续在本地处理。
                 pass
             except Exception as e:
                 logger.debug("Session affinity check failed, proceeding locally: %s", e)
 
-        # Store headers in context for tool invocations
-        # Enrich with session ID BEFORE SDK handling so tool invocations can access it
-        # Set request_headers_var BEFORE server_id_var to ensure ContextVars are captured together
+        # 将请求头和会话 ID 写入上下文，供 SDK 内的工具处理函数读取。
+        # 先设置 request_headers_var，再设置 server_id_var，以便一起捕获上下文变量。
         enriched_headers = dict(headers)
 
-        # Carry the active W3C trace context across the SDK task boundary: the
-        # session task group was created at startup, so handler tasks never see
-        # this request's contextvars. Everything downstream (tool handler,
-        # affinity forward envelope, trusted-internal dispatch) reads these headers.
+        # 通过请求头把当前 W3C 跟踪上下文传给 SDK 任务。
+        # 会话任务组在启动时创建，处理函数无法直接读取本次请求的 contextvars。
+        # 工具处理函数、会话亲和性转发和内部端点从这些请求头读取跟踪上下文。
         enriched_headers = inject_trace_context_headers(enriched_headers)
         request_headers_var.set(enriched_headers)
 
         server_id_var.set(validated)
 
-        # For session ownership: wrap send to capture session ID from response headers
-        # This allows us to register ownership for new sessions created by the SDK.
-        # Capture is gated on stateful sessions (not multi-worker affinity): the
-        # logical-owner claim below must fire on single-node deployments too.
+        # 包装 send，从响应头中提取 SDK 新建的会话 ID，以便登记会话所有权。
+        # 捕获条件是启用有状态会话，因此单节点部署也能登记所有者。
         captured_session_id: Optional[str] = None
 
         async def send_with_capture(message: Dict[str, Any]) -> None:
-            """Wrap ASGI send to capture session ID from response headers.
+            """包装 ASGI send，并从响应头提取会话 ID。
 
             Args:
-                message: ASGI message dict.
+                message: ASGI 事件字典。
             """
             nonlocal captured_session_id
             if message["type"] == "http.response.start" and settings.use_stateful_sessions:
-                # Look for mcp-session-id in response headers
+                # 在响应头中查找 mcp-session-id。
                 response_headers = message.get("headers", [])
                 for header_name, header_value in response_headers:
                     if isinstance(header_name, bytes):
@@ -6046,10 +6004,9 @@ class SessionManagerWrapper:
                         break
             await send(message)
 
-        # Propagate middleware-resolved context via ASGI scope so that MCP
-        # handlers can retrieve it even when ContextVars are lost (the SDK's
-        # task group was created at startup, so spawned handler tasks inherit
-        # the startup context rather than the per-request context).
+        # 通过 ASGI 上下文传递中间件解析好的请求信息。
+        # SDK 的任务组在启动时创建，处理任务继承启动时的上下文。
+        # 即使本次请求的 ContextVar 没有传入，MCP 处理函数也可以读取请求信息。
         scope[_MCPGATEWAY_CONTEXT_KEY] = {
             "server_id": server_id_var.get(),
             "request_headers": enriched_headers,
@@ -6062,11 +6019,10 @@ class SessionManagerWrapper:
         initialize_span_active = False
 
         async def receive_with_initialize_trace() -> Dict[str, Any]:
-            """Capture initialize requests so the public MCP handshake is traced.
+            """识别 initialize 请求，以跟踪公开 MCP 入口的握手。
 
             Returns:
-                The next ASGI receive message, with initialize payloads recorded so
-                tracing can wrap the SDK-managed handshake path.
+                下一个 ASGI 接收事件。检测到 initialize 时，开始跟踪 SDK 的握手处理。
             """
             nonlocal initialize_span_cm, initialize_span_stack, initialize_span_active
             message = await receive()
@@ -6084,27 +6040,19 @@ class SessionManagerWrapper:
                         initialize_span_active = True
             return message
 
-        # ADR-052: server-initiated request response interception.
-        # When this session has any pending RequestResponder waiting for a
-        # downstream reply, peek at this POST body. If it's a JSON-RPC
-        # response whose id matches a pending entry, route it directly to
-        # NotificationService.complete_request and short-circuit the SDK.
-        # Otherwise replay the buffered body to the SDK transparently.
-        # Only triggered when there's at least one pending request — the
-        # common case (zero pending) takes the streaming-receive fast path.
+        # 拦截对服务端主动请求的响应（ADR-052）。
+        # 会话有待回复的 RequestResponder 时，预读 POST 请求体。
+        # 如果 JSON-RPC 响应 ID 匹配待处理条目，直接交给 NotificationService.complete_request。
+        # 未匹配时，将缓冲的请求体原样交给 SDK。
+        # 无待处理请求时，直接使用流式接收。
         _notif_svc = _resolve_intercept_target(method, mcp_session_id)
         is_mcp_path = path == "/mcp" or path.endswith("/mcp") or _SERVER_SCOPED_PATH_RE.search(path) is not None
-        # check if modern era request
+        # 检查请求是否使用新版协议。
         _pv_header = headers.get("mcp-protocol-version")
         is_modern_era_request = _is_modern_protocol(_pv_header)
         if _notif_svc is not None:
-            # Authorize the caller against the session BEFORE touching the
-            # body or matching the held responder. Without this, an
-            # authenticated user who knows the victim's ``Mcp-Session-Id``
-            # plus a pending JSON-RPC ``id`` could POST a forged response
-            # here and ``complete_request`` would accept it (202) — the
-            # SDK's normal POST validation runs only when interception
-            # falls through, so the bypass would never reach it.
+            # 读取请求体或匹配待处理条目前，先检查调用方的会话权限。
+            # 拦截成功时会直接返回 202，SDK 的常规 POST 校验只在继续分发时运行。
             session_allowed, deny_status, deny_detail = await _validate_streamable_session_access(
                 mcp_session_id=mcp_session_id,
                 user_context=user_context,
@@ -6135,19 +6083,16 @@ class SessionManagerWrapper:
             if outcome is not _PeekDispatchOutcome.FALLTHROUGH:
                 return
 
-        # JSON-RPC method dispatch should still be able to report a true
-        # "method not found" error when a client probes an unknown method
-        # without a usable Streamable HTTP session. The SDK validates the
-        # missing Mcp-Session-Id before method dispatch and would otherwise
-        # collapse this case to -32600 "Missing session ID". Peek only small,
-        # single-message JSON-RPC requests; known methods and malformed/large
-        # bodies fall through to the SDK's normal transport/session checks.
+        # 客户端没有可用会话时，查询未知方法仍应得到“方法不存在”。
+        # SDK 在方法分发前检查 Mcp-Session-Id，会先返回 -32600 "Missing session ID"。
+        # 因此这里预读小型、单条 JSON-RPC 请求。
+        # 已知方法、格式错误或过大的请求体继续走 SDK 的传输和会话检查。
         if method == "POST" and mcp_session_id == "not-provided" and is_mcp_path and not is_internally_forwarded and not is_modern_era_request:
             peek = await _drain_request_body(receive)
             if peek.disconnected:
                 logger.debug("POST %s aborted by client mid-body (unknown-method peek); not replaying", path)
                 return
-            if peek.body is None:  # type-narrow for mypy; invariant rules this out unless disconnected
+            if peek.body is None:  # 缩小 mypy 的类型范围。通常只有连接断开后才会出现 None。
                 return
             if not peek.too_large:
                 try:
@@ -6174,27 +6119,16 @@ class SessionManagerWrapper:
                 replay_tail_more_body=peek.replay_tail_more_body,
             )
 
-        # Spec-mandated notification short-circuit. JSON-RPC 2.0 + MCP
-        # Streamable HTTP: a notification (a request without an ``id``) is
-        # fire-and-forget — the server MUST NOT respond to it, and the spec
-        # acknowledges receipt with 202 Accepted regardless of session state.
-        # The MCP SDK's ``_validate_session`` enforces session-id presence
-        # for *every* POST and 400s here, which violates the notification
-        # rule. We peek the body only when no session id was presented (the
-        # common notification case is the post-init `notifications/initialized`
-        # round trip) on an MCP path — POSTs with a session id keep the
-        # streaming-receive fast path; non-MCP paths are not ours to peek
-        # (and may legitimately have no body / non-JSON body). Single-message
-        # bodies only; batches fall through to the SDK in case it ever grows
-        # proper batch handling.
-        # Skip when the affinity-forwarded path has already consumed the
-        # receive (it reads the body itself for the /rpc forward and
-        # falls through to the SDK on failure). Re-reading would observe
-        # an http.disconnect from the now-exhausted original receive and
-        # short-circuit the SDK fallback that the trusted-internal flow
-        # depends on. Forwarded requests already carry an Mcp-Session-Id
-        # in production, but tests exercise the no-session forwarded path
-        # so the gate is needed.
+        # 按 JSON-RPC 2.0 和 MCP Streamable HTTP 的通知规则提前处理。
+        # 通知没有 ``id``。服务端用 HTTP 202 确认接收，无需发送 JSON-RPC 响应。
+        # SDK 的 ``_validate_session`` 对所有 POST 检查会话 ID，缺少时返回 400。
+        # 因此，只在 MCP 路径缺少会话 ID 时预读单条消息。
+        # 初始化后的 `notifications/initialized` 是常见例子。
+        # 有会话 ID 的 POST 继续流式接收。批量消息交给 SDK。
+        # 会话亲和性转发已经消费请求体时跳过预读。
+        # /rpc 转发失败会回到 SDK。此时再次读取原始 receive 会得到 http.disconnect，
+        # 提前中断 SDK 回退。生产环境的转发请求携带 Mcp-Session-Id，
+        # 测试也覆盖没有会话 ID 的转发路径。
         if method == "POST" and mcp_session_id == "not-provided" and is_mcp_path and not is_internally_forwarded and not is_modern_era_request:
             peek = await _maybe_short_circuit_notification(receive)
             outcome, receive = await _dispatch_peek_outcome(
@@ -6229,9 +6163,8 @@ class SessionManagerWrapper:
             await session_manager.handle_request(scope, receive_with_initialize_trace, send_with_capture)
             logger.debug("[STATEFUL] Streamable HTTP request completed successfully | Session: %s", mcp_session_id)
 
-            # Register ownership for the session we just handled
-            # This captures both existing sessions (mcp_session_id from request)
-            # and new sessions (captured_session_id from response)
+            # 为本次处理的会话登记所有者。
+            # 已有会话 ID 来自请求，新会话 ID 来自响应。
             logger.debug(
                 "[HTTP_AFFINITY_DEBUG] affinity_enabled=%s stateful=%s captured=%s mcp_session_id=%s",
                 settings.mcpgateway_session_affinity_enabled,
@@ -6239,17 +6172,14 @@ class SessionManagerWrapper:
                 captured_session_id,
                 mcp_session_id,
             )
-            # Two distinct writes happen here:
+            # 此处写入两类信息：
             #
-            #   * Claim the *logical owner* in the shared session registry.
-            #     This is what `_validate_streamable_session_access` reads on
-            #     subsequent POST/DELETE/GET requests, so it MUST fire whether
-            #     or not multi-worker affinity is enabled — single-node
-            #     deployments still need ownership recorded for the GET-stream
-            #     gate to recognise the legitimate owner.
+            #   * 在共享会话注册表中登记逻辑所有者。
+            #     `_validate_streamable_session_access` 在后续 POST、DELETE 和 GET 中读取它。
+            #     无论是否启用多工作进程亲和性，都需要登记。
+            #     单节点部署的 GET 流也需要用这条记录识别会话所有者。
             #
-            #   * Register the *worker-affinity* mapping. This only matters
-            #     when multi-worker affinity is on and stays gated.
+            #   * 启用多工作进程亲和性时，登记会话与工作进程的映射。
             session_to_register: Optional[str] = None
             requester_email = user_context.get("email") if isinstance(user_context, dict) else None
             if settings.use_stateful_sessions:
@@ -6265,8 +6195,7 @@ class SessionManagerWrapper:
                                 effective_owner,
                             )
                 elif mcp_session_id != "not-provided":
-                    # Existing client-provided IDs may only refresh ownership
-                    # when they are already bound to the caller's principal.
+                    # 客户端提供的现有会话 ID 已绑定到当前调用者时，才刷新所有权记录。
                     session_allowed, _deny_status, _deny_detail = await _validate_streamable_session_access(
                         mcp_session_id=mcp_session_id,
                         user_context=user_context,
@@ -6285,7 +6214,7 @@ class SessionManagerWrapper:
             )
             if session_to_register and settings.mcpgateway_session_affinity_enabled:
                 try:
-                    # First-Party - lazy import to avoid circular dependencies
+                    # 延迟导入，避免循环依赖。
                     # First-Party
                     from mcpgateway.services.session_affinity import get_session_affinity, get_worker_id  # pylint: disable=import-outside-toplevel
 
@@ -6301,7 +6230,7 @@ class SessionManagerWrapper:
                     logger.warning("Failed to register session ownership: %s", e)
 
         except anyio.ClosedResourceError:
-            # Expected when client closes one side of the stream (normal lifecycle)
+            # 客户端关闭流的一端时，这是正常情况。
             logger.debug("Streamable HTTP connection closed by client (ClosedResourceError)")
         except Exception as e:
             span_exit_exc = (type(e), e, e.__traceback__)

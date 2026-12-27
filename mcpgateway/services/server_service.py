@@ -905,7 +905,7 @@ class ServerService(BaseService):
         try:
             logger.info("Registering server: %s", server_in.name)
             oauth_config = await protect_oauth_config_for_storage(getattr(server_in, "oauth_config", None))
-            # # Create the new server record.
+            # 创建虚拟服务记录。
             db_server = DbServer(
                 name=server_in.name,
                 description=server_in.description,
@@ -914,28 +914,28 @@ class ServerService(BaseService):
                 tags=server_in.tags or [],
                 team_id=team_id,
                 owner_email=owner_email or created_by,
-                # IMPORTANT: Prefer function parameter over schema default
-                # The API has visibility as a separate Body param that should override schema default
+                # 优先使用函数参数提供的可见范围。
+                # API 单独接收 visibility 请求体参数，用它覆盖 schema 默认值。
                 visibility=visibility or getattr(server_in, "visibility", None) or "public",
-                # OAuth 2.0 configuration for RFC 9728 Protected Resource Metadata
+                # 用于 RFC 9728 受保护资源元数据的 OAuth 2.0 配置。
                 oauth_enabled=getattr(server_in, "oauth_enabled", False) or False,
                 oauth_config=oauth_config,
                 oauth_config_approved=bool(oauth_authorized and server_in.oauth_enabled and oauth_config and resolve_server_oauth_issuers(oauth_config)),
                 oauth_config_generation=uuid4().hex,
                 instructions=getattr(server_in, "instructions", None),
-                # Metadata fields
+                # 元数据字段。
                 created_by=created_by,
                 created_from_ip=created_from_ip,
                 created_via=created_via,
                 created_user_agent=created_user_agent,
                 version=1,
             )
-            # Check for existing server with the same name (with row locking to prevent race conditions)
-            # The unique constraint is on (team_id, owner_email, name), so we check based on that
+            # 检查是否存在同名虚拟服务，并用行锁防止竞态。
+            # 查询条件对应唯一约束 (team_id, owner_email, name)。
             owner_email_to_check = owner_email or created_by
             team_id_to_check = team_id
 
-            # Build conditions based on the actual unique constraint: (team_id, owner_email, name)
+            # 按唯一约束 (team_id, owner_email, name) 构造查询条件。
             conditions = [
                 DbServer.name == server_in.name,  # pylint: disable=comparison-with-callable
                 DbServer.team_id == team_id_to_check if team_id_to_check else DbServer.team_id.is_(None),
@@ -947,7 +947,7 @@ class ServerService(BaseService):
             existing_server = get_for_update(db, DbServer, where=and_(*conditions))
             if existing_server:
                 raise ServerNameConflictError(server_in.name, enabled=existing_server.enabled, server_id=existing_server.id, visibility=existing_server.visibility)
-            # Set custom UUID if provided
+            # 如果调用方提供 UUID，则使用该值。
             if server_in.id:
                 logger.info("Setting custom UUID for server: %s", server_in.id)
                 db_server.id = server_in.id
@@ -959,7 +959,7 @@ class ServerService(BaseService):
             _associate_server_entities(db, db_server, server_in)
             _apply_server_interfaces(db_server, getattr(server_in, "interfaces", None))
 
-            # Commit the new record and refresh.
+            # 提交新记录并刷新 ORM 对象。
             db.commit()
             db.refresh(db_server)
             after_import_commit_sync(notify_dataplane)
@@ -967,10 +967,10 @@ class ServerService(BaseService):
             cache = _get_registry_cache()
             await after_import_commit(cache.invalidate_servers)
 
-            # Force load the relationship attributes.
+            # 在这里加载 ORM 关系属性。
             _ = db_server.tools, db_server.resources, db_server.prompts, db_server.a2a_agents
 
-            # Assemble response data with associated item IDs.
+            # 将关联条目的 ID 写入响应数据。
             server_data = {
                 "id": db_server.id,
                 "name": db_server.name,

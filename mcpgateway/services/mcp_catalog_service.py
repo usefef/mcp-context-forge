@@ -59,7 +59,7 @@ def _serialize(method: str, row: Any, *, model_items: bool = False) -> Any:
     Returns:
         SDK model or wire representation, or None for a model-hidden tool.
     """
-    # Import after transport initialization to reuse its canonical MCP serializers.
+    # 等传输层初始化后再导入，以复用统一的 MCP 序列化函数。
     # First-Party
     from mcpgateway.transports.streamablehttp_transport import _to_mcp_resource, _tools_for_client  # pylint: disable=import-outside-toplevel
 

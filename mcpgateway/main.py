@@ -3084,31 +3084,29 @@ class SSOUserProvisioningGateMiddleware(BaseHTTPMiddleware):
 _SERVER_MCP_PATH_RE = re.compile(r"/servers/([^/]+)/mcp/?")
 
 
+# 路由路径中转
 class MCPPathRewriteMiddleware:
     """
-    Middleware that rewrites paths ending with '/mcp' to '/mcp/', after performing authentication.
-
-    - Rewrites exact '/mcp' to '/mcp/' so Starlette's mount does not emit a 307 redirect.
-    - Rewrites '/servers/<server_id>/mcp' and
-      '/v1/virtual-servers/<server_id>/mcp' to '/mcp/'.
-    - Keeps ASGI ``raw_path`` aligned with rewritten paths when present.
-    - Only exact '/mcp' and server-scoped MCP transport paths are rewritten.
-    - Authentication is performed before any path rewriting.
-    - If authentication fails, the request is not processed further.
-    - All other requests are passed through without change.
-    - Routes through the middleware stack (including CORSMiddleware) for proper CORS preflight handling.
-
-    Attributes:
-        application (Callable): The next ASGI application to process the request.
+        在鉴权之后，将结尾为 /mcp 的路径重写为 /mcp/ 的中间件。
+        将精确匹配的 /mcp 重写为 /mcp/，以避免 Starlette 的 mount（挂载）发出 307 重定向。
+        将 /servers/<server_id>/mcp 和 /v1/virtual-servers/<server_id>/mcp 重写为 /mcp/。
+        当存在 ASGI raw_path 时，使其与重写后的路径保持一致。
+        仅精确匹配的 /mcp 以及服务器作用域（server-scoped）的 MCP 传输路径会被重写。
+        在任何路径重写之前执行鉴权。
+        如果鉴权失败，则不再进一步处理该请求。
+        所有其他请求原样透传，不作修改。
+        通过中间件栈（包括 CORSMiddleware）进行路由，以正确处理 CORS 预检（preflight）请求。
+        属性：
+        application (Callable): 用于处理请求的下一个 ASGI 应用。
     """
 
     def __init__(self, application, dispatch=None):
         """
-        Initialize the middleware with the ASGI application.
+        使用 ASGI 应用初始化中间件。
 
         Args:
-            application (Callable): The next ASGI application to handle the request.
-            dispatch (Callable, optional): An optional dispatch function for additional middleware processing.
+            application (Callable): 接收请求的下一个 ASGI 应用。
+            dispatch (Callable, optional): 执行额外请求处理的可选分发函数。
 
         Example:
             >>> import asyncio
@@ -3119,16 +3117,16 @@ class MCPPathRewriteMiddleware:
             True
         """
         self.application = application
-        self.dispatch = dispatch  # this can be TokenScopingMiddleware
+        self.dispatch = dispatch  # 可以使用 TokenScopingMiddleware 的分发函数。
 
     async def __call__(self, scope, receive, send):
         """
-        Intercept and potentially rewrite the incoming HTTP request path.
+        拦截 HTTP 请求，并按路径规则改写请求路径。
 
         Args:
-            scope (dict): The ASGI connection scope.
-            receive (Callable): Awaitable that yields events from the client.
-            send (Callable): Awaitable used to send events to the client.
+            scope (dict): ASGI 连接的上下文。
+            receive (Callable): 接收客户端事件的异步函数。
+            send (Callable): 向客户端发送事件的异步函数。
 
         Examples:
             >>> import asyncio
@@ -3136,7 +3134,7 @@ class MCPPathRewriteMiddleware:
             >>> app_mock = AsyncMock()
             >>> middleware = MCPPathRewriteMiddleware(app_mock)
 
-            >>> # Test path rewriting for /servers/123/mcp
+            >>> # 验证虚拟服务路径 /servers/123/mcp 的改写。
             >>> scope = { "type": "http", "path": "/servers/123/mcp", "headers": [(b"host", b"example.com")] }
             >>> receive = AsyncMock()
             >>> send = AsyncMock()
@@ -3146,7 +3144,7 @@ class MCPPathRewriteMiddleware:
             '/mcp/'
             >>> app_mock.assert_called()
 
-            >>> # Test regular path (no rewrite)
+            >>> # 验证普通路径 /tools 原样传递。
             >>> scope = { "type": "http","path": "/tools","headers": [(b"host", b"example.com")] }
             >>> with patch('mcpgateway.main.streamable_http_auth', return_value=True):
             ...     asyncio.run(middleware(scope, receive, send))
@@ -3157,46 +3155,45 @@ class MCPPathRewriteMiddleware:
             await self.application(scope, receive, send)
             return
 
-        # If a dispatch (request middleware) is provided, adapt it
+        # 提供 dispatch 时，将 ASGI 请求包装成 Starlette 请求交给它处理。
         if self.dispatch is not None:
             request = starletteRequest(scope, receive=receive)
 
             async def call_next(_req: starletteRequest) -> starletteResponse:
                 """
-                Handles the next request in the middleware chain by calling a streamable HTTP response.
+                将当前请求交给 Streamable HTTP 处理流程。
 
                 Args:
-                    _req (starletteRequest): The incoming request to be processed.
+                    _req (starletteRequest): 分发函数传入的当前请求。
 
                 Returns:
-                    starletteResponse: A response generated from the streamable HTTP call.
+                    starletteResponse: Streamable HTTP 调用的响应。
                 """
                 return await self._call_streamable_http(scope, receive, send)
 
             response = await self.dispatch(request, call_next)
 
             if response is None:
-                # Either the dispatch handled the response itself,
-                # or it blocked the request. Just return.
+                # 分发函数如果已自行响应或拦截请求，这里直接返回。
                 return
 
             await response(scope, receive, send)
             return
 
-        # Otherwise, just continue as normal
+        # 未提供分发函数时，直接进入 Streamable HTTP 处理流程。
         await self._call_streamable_http(scope, receive, send)
 
     async def _call_streamable_http(self, scope, receive, send):
         """
-        Handles the streamable HTTP request after authentication and path rewriting.
+        验证请求身份，并按规则处理 Streamable HTTP 路径。
 
-        If auth succeeds and path ends with /mcp, rewrites to /mcp/ and calls self.application
-        (continuing through middleware stack including CORSMiddleware).
+        认证通过后，将符合规则的 MCP 路径改写到 /mcp/ 挂载点。
+        调用 self.application 后，请求继续经过包括 CORSMiddleware 在内的中间件。
 
         Args:
-            scope (dict): The ASGI connection scope containing request metadata.
-            receive (Callable): The function to receive events from the client.
-            send (Callable): The function to send events to the client.
+            scope (dict): 包含请求元数据的 ASGI 连接上下文。
+            receive (Callable): 接收客户端事件的异步函数。
+            send (Callable): 向客户端发送事件的异步函数。
 
         Example:
             >>> import asyncio
@@ -3210,7 +3207,7 @@ class MCPPathRewriteMiddleware:
             ...     asyncio.run(middleware._call_streamable_http(scope, receive, send))
             >>> app_mock.assert_called_once_with(scope, receive, send)
 
-            >>> # Exact /mcp is normalized to avoid Starlette's mount redirect.
+            >>> # 将精确匹配的 /mcp 改写为 /mcp/，以避免 Starlette 重定向。
             >>> scope = {"type": "http", "path": "/mcp"}
             >>> with patch('mcpgateway.main.streamable_http_auth', return_value=True):
             ...     asyncio.run(middleware._call_streamable_http(scope, receive, send))
@@ -3219,47 +3216,47 @@ class MCPPathRewriteMiddleware:
         """
         original_path = scope.get("path", "")
 
-        # Strip root_path prefix before pattern matching.
-        # In reverse proxy deployments, scope["path"] may contain the full path
-        # including the proxy prefix (e.g., "/dev/mcp-gateway/service/gateway/servers/123/mcp").
-        # We need to strip this prefix to correctly match server-scoped patterns.
+        # 匹配路径之前先移除 root_path 前缀。
+        # 在反向代理部署中，scope["path"] 可能包含完整路径，
+        # 例如 "/dev/mcp-gateway/service/gateway/servers/123/mcp"。
+        # 移除代理前缀后，才能匹配虚拟服务的路径。
         root_path = (scope.get("root_path") or settings.app_root_path or "").rstrip("/")
         app_path = _normalize_scope_path(original_path, root_path)
         internal_app_path = replace_api_path_alias(app_path)
 
-        # Authenticate against the app-relative internal path without changing
-        # the shared ASGI scope. The original scope remains available for
-        # headers, root_path, and response URL construction.
+        # 使用应用内的相对路径进行认证，并保留共享的 ASGI scope。
+        # 后续代码仍可从原始 scope 读取请求头和 root_path，
+        # 也可以用它构造响应中的 URL。
         auth_ok = await streamable_http_auth(scope, receive, send, request_path=internal_app_path)
         if not auth_ok:
             return
 
-        # Update modified_path to the app-relative path (without root_path prefix).
-        # This ensures streamablehttp_transport can extract server_id via regex (#4266).
+        # 将不带 root_path 前缀的应用内路径保存到 modified_path。
+        # 传输层用正则表达式从中提取 server_id（#4266）。
         scope["modified_path"] = app_path
 
-        # Skip rewriting for well-known URIs (RFC 9728 OAuth metadata, etc.)
-        # These paths may end with /mcp but should not be rewritten to the MCP transport
+        # 保留 well-known URI，例如 RFC 9728 定义的 OAuth 元数据地址。
+        # 即使这类路径以 /mcp 结尾，也应继续交给原有路由处理。
         if not app_path.startswith("/.well-known/"):
             if app_path == "/mcp":
                 self._apply_mcp_rewrite(scope, root_path)
                 await self.application(scope, receive, send)
                 return
             if app_path.endswith("/mcp") or (app_path.endswith("/mcp/") and app_path != "/mcp/"):
-                # SECURITY: Only rewrite recognised MCP paths — /servers/{id}/mcp
-                # and its versioned product-language alias
-                # /v1/virtual-servers/{id}/mcp.
-                # Arbitrary prefixes (e.g. /foo/mcp) must NOT be rewritten to
-                # /mcp/ as that would expose the global MCP transport under
-                # undocumented aliases, broadening the externally reachable
-                # route surface.
+                # 安全要求：只改写明确支持的虚拟服务 MCP 路径。
+                # 标准路径为 /servers/{id}/mcp。
+                # 带版本号的别名为 /v1/virtual-servers/{id}/mcp。
+                # 其他前缀保留原路径。
+                # 如果将其他路径也改写到 /mcp/，
+                # 全局 MCP 传输层就会多出未声明的入口，
+                # 从而扩大外部可访问的路由范围。
                 if internal_app_path.startswith("/servers/"):
-                    # Validate that a non-empty server_id segment is present.
-                    # Without this check, paths like /servers//mcp (empty ID)
-                    # would be rewritten and silently fall through (#3891).
+                    # 检查路径中是否包含非空的 server_id。
+                    # 这个检查可防止空 ID 路径被改写后
+                    # 继续进入后续处理（#3891）。
                     _srv_match = _SERVER_MCP_PATH_RE.fullmatch(internal_app_path)
                 else:
-                    # Not a recognised server-scoped path — do not rewrite.
+                    # 路径不属于已识别的虚拟服务，保留原路径。
                     await self.application(scope, receive, send)
                     return
 
@@ -3269,13 +3266,13 @@ class MCPPathRewriteMiddleware:
                     return
 
                 if internal_app_path != app_path:
-                    # Downstream Python and Rust MCP transports extract the
-                    # server ID from the canonical /servers/{id}/mcp shape.
-                    # Preserve that scoped identity while rewriting the public
-                    # alias to the shared /mcp/ mount.
+                    # 下游 Python 和 Rust MCP 传输层从标准路径
+                    # /servers/{id}/mcp 提取虚拟服务 ID。
+                    # 将公开别名改写到共享的 /mcp/ 挂载点时，
+                    # 保留原请求对应的虚拟服务 ID。
                     scope["modified_path"] = internal_app_path
-                # Rewrite to /mcp/ and continue through middleware (lets CORSMiddleware handle preflight)
-                # Preserve root_path prefix when rewriting
+                # 将路径改写到 /mcp/，让 CORSMiddleware 继续处理预检请求。
+                # 改写时保留 root_path 前缀。
                 self._apply_mcp_rewrite(scope, root_path)
                 await self.application(scope, receive, send)
                 return
@@ -3283,14 +3280,15 @@ class MCPPathRewriteMiddleware:
 
     @staticmethod
     def _apply_mcp_rewrite(scope, root_path: str) -> str:
-        """Rewrite a validated MCP transport path to the mounted /mcp/ app path."""
+        """将已校验的 MCP 传输路径改写到 /mcp/ 挂载点。"""
         original_path = scope.get("path", "")
         new_path = f"{root_path}/mcp/" if root_path else "/mcp/"
         scope["path"] = new_path
 
         if "raw_path" in scope:
             try:
-                # ASGI raw_path stores raw octets; latin-1 preserves a 1:1 byte mapping for valid values.
+                # ASGI 的 raw_path 保存原始字节。
+                # latin-1 将其支持的每个字符编码为一个字节。
                 scope["raw_path"] = new_path.encode("latin-1")
             except (UnicodeEncodeError, ValueError):
                 logger.warning("MCPPathRewriteMiddleware: non-latin-1 raw_path skipped for %s", new_path)
@@ -3394,7 +3392,7 @@ def _register_middleware(app: FastAPI) -> tuple[Optional[Any], bool, list]:  # p
         # Add streamable HTTP middleware for /mcp routes with token scoping
         app.add_middleware(MCPPathRewriteMiddleware, dispatch=token_scoping_middleware)
     else:
-        # Add streamable HTTP middleware for /mcp routes
+        # 为 /mcp 路由添加流式 HTTP 中间件
         app.add_middleware(MCPPathRewriteMiddleware)
 
     # Add HTTP authentication hook middleware for plugins (before auth dependencies)
@@ -11615,32 +11613,32 @@ logger.info(f"Admin API enabled: {ADMIN_API_ENABLED}")
 
 
 class MCPRuntimeHeaderTransportWrapper:
-    """Annotate Python-owned MCP transport responses with the active runtime marker."""
+    """在 Python MCP 传输层的响应中标明当前运行时。"""
 
-    def __init__(self, transport_app, *, runtime_name: str) -> None:
-        """Wrap an MCP transport app and stamp a runtime header on responses.
+    def __init__(self, transport_app: SessionManagerWrapper, *, runtime_name: str) -> None:
+        """包装 MCP 传输应用，并在响应中写入运行时标识。
 
         Args:
-            transport_app: Underlying MCP transport app.
-            runtime_name: Runtime label to expose via response headers.
+            transport_app: 实际处理请求的 MCP 传输应用。
+            runtime_name: 写入响应头的运行时名称。
         """
         self.transport_app = transport_app
         self.runtime_name = runtime_name.encode("ascii")
 
     async def handle_streamable_http(self, scope, receive, send):
-        """Forward an MCP request while ensuring the runtime marker header is present.
+        """转发 MCP 请求，并确保响应包含运行时响应头。
 
         Args:
-            scope: Incoming ASGI scope.
-            receive: ASGI receive callable.
-            send: ASGI send callable.
+            scope: 当前请求的 ASGI 上下文。
+            receive: 接收 ASGI 事件的函数。
+            send: 发送 ASGI 事件的函数。
         """
 
         async def _send_with_runtime_header(message):
-            """Attach MCP runtime mode headers before sending the ASGI event downstream.
+            """发送 ASGI 响应起始事件之前，补充 MCP 运行时响应头。
 
             Args:
-                message: Outgoing ASGI message emitted by the wrapped application.
+                message: 被包装的应用发出的 ASGI 事件。
             """
             if message.get("type") == "http.response.start":
                 headers = list(message.get("headers") or [])
@@ -11654,47 +11652,45 @@ class MCPRuntimeHeaderTransportWrapper:
 
 
 def _select_mcp_ingress(_scope: dict) -> str:
-    """Pick the registered MCPIngressMount ingress to serve a request.
+    """从 MCPIngressMount 注册的入口中选择本次请求使用的入口。
 
     Args:
-        _scope: ASGI scope (unused today; reserved so future selectors
-            can route by method/path/headers without changing the
-            mount's API).
+        _scope: ASGI 上下文。当前固定选择 Python 入口。
+            此参数允许选择器以后根据方法、路径或请求头分发请求。
 
     Returns:
-        The ingress name to look up in the mount's registry.
+        用于在注册表中查找入口的名称。
     """
     return "python"
 
 
 def _build_mcp_transport_app():
-    """Build the ASGI app to mount at public ``/mcp``.
+    """创建挂载到公开路径 /mcp 的 ASGI 应用。
 
     Returns:
-        An :class:`MCPIngressMount` with the Python transport registered.
-        The ``/mcp`` mount calls ``returned_app.handle_streamable_http``
-        (legacy interface kept for backward compatibility with the
-        existing mount line).
+        已注册 Python 传输入口的 MCPIngressMount 实例。
+        /mcp 挂载点通过原有的 handle_streamable_http 接口调用它。
     """
     # First-Party
     from mcpgateway.transports.mcp_ingress_mount import MCPIngressMount  # pylint: disable=import-outside-toplevel
 
+    # SessionManagerWrapper 的实例叫 streamable_http_session
     python_transport = MCPRuntimeHeaderTransportWrapper(streamable_http_session, runtime_name="python")
 
     ingress = MCPIngressMount(selector=_select_mcp_ingress, fallback=python_transport.handle_streamable_http)
     ingress.register("python", python_transport.handle_streamable_http)
 
     logger.info("/mcp is mounted on the Python transport.")
-    # The legacy mount line calls .handle_streamable_http on the returned
-    # app; expose that name on a tiny shim so the mount line can stay
-    # unchanged. (.dispatch is the modern ASGI 3.0 callable.)
+    # 挂载入口沿用返回对象的 .handle_streamable_http 接口。
+    # 通过这个名称暴露 .dispatch，
+    # 它是符合 ASGI 3.0 的可调用入口。
     ingress.handle_streamable_http = ingress.dispatch  # type: ignore[attr-defined]
     return ingress
 
 
 mcp_transport_app = _build_mcp_transport_app()
 
-# Streamable http Mount
+# 挂载 Streamable HTTP 入口。
 app.mount("/mcp", app=MCPOriginHostGate(mcp_transport_app.handle_streamable_http))
 
 

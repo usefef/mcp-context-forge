@@ -2746,7 +2746,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 visibility=visibility,
             )
 
-            # Import needs the upstream result to report discovered references and a missing credential.
+            # 导入需要读取后端结果，以报告发现的引用和缺少的凭据。
             if import_requires_credentials or (created_via != "import" and getattr(settings, "gateway_async_lifecycle_enabled", False) is True):
                 return await self._register_gateway_pending(
                     db,
@@ -2806,7 +2806,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             )
 
             if gateway.one_time_auth:
-                # For one-time auth, clear auth_type and auth_value after initialization
+                # 使用一次性认证时，在初始化后清除 auth_type 和 auth_value。
                 auth_type = "one_time_auth"
                 auth_value = None
                 oauth_config = None
@@ -2817,9 +2817,9 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 oauth_config = preparation.oauth_config
                 sigv4_config = preparation.sigv4_config
 
-            # DbTool.auth_value is Mapped[Optional[str]] (Text), so encode the dict before
-            # storing it there. DbGateway.auth_value is Mapped[Optional[Dict]] (JSON) and
-            # receives the plain dict directly (see assignment above).
+            # DbTool.auth_value 使用 Text 字段，写入前先将字典编码为字符串。
+            # DbGateway.auth_value 使用 JSON 字段，
+            # 可以直接接收字典。
             tool_auth_value = encode_auth(auth_value) if isinstance(auth_value, dict) else auth_value
 
             refusals = self._validation_refusals(tools, getattr(gateway, "tool_validation_policy", None), {}, context=f"register_gateway {gateway.name}")
@@ -2837,7 +2837,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             url=preparation.normalized_url,
                             original_description=tool.description,
                             description=tool.description,
-                            integration_type="MCP",  # Gateway-discovered tools are MCP type
+                            integration_type="MCP",  # 从后端网关发现的工具使用 MCP 类型。
                             request_type=tool.request_type,
                             headers=tool.headers,
                             input_schema=tool.input_schema,
@@ -2847,14 +2847,14 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             jsonpath_filter=tool.jsonpath_filter,
                             auth_type=auth_type,
                             auth_value=tool_auth_value,
-                            # Federation metadata
+                            # 联邦接入元数据。
                             created_by=created_by or "system",
                             created_from_ip=created_from_ip,
-                            created_via="federation",  # These are federated tools
+                            created_via="federation",  # 标记此工具来自联邦接入。
                             created_user_agent=created_user_agent,
                             federation_source=gateway.name,
                             version=1,
-                            # Inherit team assignment from gateway
+                            # 继承后端网关的团队、所有者和可见范围。
                             team_id=team_id,
                             owner_email=owner_email,
                             visibility=visibility,
@@ -2862,11 +2862,11 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                             validation_refusal=refusals.get(tool.name),
                         )
                     )
-                    # Warn after the tool is already in db_tools, not before: this call is
-                    # diagnostic-only and must never be able to remove a tool from federation.
-                    # It shares this try/except with the DbTool construction above, so if it
-                    # ran first, a future change that made it raise would silently drop the
-                    # tool here instead of merely failing to log.
+                    # 将工具加入 db_tools 后再记录警告。
+                    # 此调用只用于诊断。
+                    # 警告与 DbTool 构造共用同一个 try/except。
+                    # 因此先保存工具记录，
+                    # 即使后续警告抛出异常，工具也会留在导入列表中。
                     warn_unprovable_patterns(tool.input_schema, source=f"gateway:{preparation.normalized_url}/tool:{tool.name}")
                     warn_unprovable_patterns(tool.output_schema, source=f"gateway:{preparation.normalized_url}/tool:{tool.name}")
                 except Exception as e:
@@ -3053,7 +3053,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                         )
                     )
 
-            # Create DB model
+            # 创建后端网关的数据库记录。
             db_gateway = DbGateway(
                 name=gateway.name,
                 slug=preparation.slug_name,
@@ -3074,29 +3074,29 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 tools=db_tools,
                 resources=db_resources,
                 prompts=db_prompts,
-                # Gateway metadata
+                # 后端网关元数据。
                 created_by=created_by,
                 created_from_ip=created_from_ip,
                 created_via=created_via or "api",
                 created_user_agent=created_user_agent,
                 version=1,
-                # Team scoping fields
+                # 团队范围字段。
                 team_id=team_id,
                 owner_email=owner_email,
                 visibility=visibility,
                 ca_certificate=gateway.ca_certificate,
                 ca_certificate_sig=gateway.ca_certificate_sig,
                 signing_algorithm=gateway.signing_algorithm,
-                # mTLS client certificate/key
+                # mTLS 客户端证书和私钥。
                 client_cert=getattr(gateway, "client_cert", None),
                 client_key=await self._encrypt_client_key(getattr(gateway, "client_key", None)),
-                # Gateway mode configuration
+                # 后端网关的运行模式。
                 gateway_mode=preparation.gateway_mode,
                 refresh_interval_seconds=getattr(gateway, "refresh_interval_seconds", None),
             )
 
-            # Add to DB and commit immediately so tools/resources/prompts are visible
-            # to other workers before the HTTP response reaches the client.
+            # 写入数据库后立即提交。
+            # 其他工作进程在客户端收到 HTTP 响应前就能读取工具、资源和提示词。
             # Without this, clients issuing follow-up requests (e.g., manual refresh)
             # can hit a different worker that hasn't seen the uncommitted data yet.
             db.add(db_gateway)
@@ -9371,7 +9371,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, signing_auth),
             pinned_target=pinned_target,
         ) as client:
-            # Client auto-initializes; get capabilities from the auto-initialized session
+            # 客户端自动初始化会话，然后从会话读取后端声明的能力。
             capabilities = client.server_capabilities.model_dump(by_alias=True, exclude_none=True)
             raw_instructions = client.instructions or None
             if raw_instructions and len(raw_instructions) > SecurityValidator.MAX_DESCRIPTION_LENGTH:
