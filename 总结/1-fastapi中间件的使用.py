@@ -72,19 +72,15 @@ class MCPOriginHostGate:
     def __init__(self, app: ASGIApp):
         self.app = app
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        # (源 IP, 源端口，目的 IP, 目的端口)。
+        # 一条 TCP 连接 = 两个 socket（一端一个）= 两个端口 = 一个四元组
+        # 而 HTTP 的 method、path、header 是 应用层的 东西，跑在这条连接之上，请求本身没有端口
+        path = scope["path"]
+        root_path = scope["root_path"]
         _client = scope.get("client")
-        print(_client)
-        # 示例：在此做 Origin / Host 校验，不通过可直接短路返回
-        # headers = dict(scope.get("headers", []))
-        # host = headers.get(b"host", b"").decode()
-        # if host not in {"127.0.0.1:8000", "localhost:8000"}:
-        #     await send({
-        #         "type": "http.response.start",
-        #         "status": 403,
-        #         "headers": ,
-        #     })
-        #     await send({"type": "http.response.body", "body": b"forbidden host"})
-        #     return
+        print(f"scope: {scope}")
+        print(f"请求路径:{path}, 根路径:{root_path}, TCP socket 的源端口{_client}")
+
         await self.app(scope, receive, send)
 
 
@@ -100,7 +96,35 @@ async def mcp_rpc():
 
 app = FastAPI()
 app.add_middleware(RequestLogMiddleware)
+
+# 其中中间件的包裹顺序与运行顺序是相反的，但是 的mount是路由，所以不是 "中间件"，是 "路由"
+# 只要app=MCPOriginHostGate() 能够运行，并且是能够接收 (scope, receive, send)，mcp_app 同理
 app.mount("/mcp", app=MCPOriginHostGate(mcp_app))
+
+
+"""
+app.add_middleware(ExceptionMiddleware)
+app.add_middleware(RequestLogMiddleware)
+app.add_middleware(ServerErrorMiddleware)
+
+->Ex_app = ExceptionMiddleware(app)
+->Re_app = RequestLogMiddleware(Ex_app)
+->Se_app = ServerErrorMiddleware(Re_app)
+uvicorn.run(Se_app, host="127.0.0.1", port=8000)
+
+
+uvicorn（最外层）
+  └─ ServerErrorMiddleware            ← FastAPI 自动加的，最外层
+      └─ RequestLogMiddleware         ← 你 add_middleware 的
+          └─ ExceptionMiddleware      ← FastAPI 自动加的
+              └─ app.router
+                  └─ Mount("/mcp")      ← 路由匹配到这里
+                      └─ MCPOriginHostGate   ← print(_client) 在这里
+                          └─ mcp_app.router
+                              └─ Mount 剥掉 /mcp 后匹配 "/tools"
+                                  └─ mcp_tools 处理函数
+
+"""
 
 
 @app.get("/api/hello")

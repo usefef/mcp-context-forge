@@ -5390,7 +5390,7 @@ class SessionManagerWrapper:
             stateless = True
 
         self.session_manager = StreamableHTTPSessionManager(
-            app=mcp_app,
+            app=mcp_app,   # 这就是 mcp 服务端数据的开端
             event_store=event_store,
             json_response=settings.json_response_enabled,
             stateless=stateless,
